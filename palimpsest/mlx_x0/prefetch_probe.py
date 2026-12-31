@@ -12,9 +12,13 @@ a marked decode step records:
     residual), measured after `mx.eval` of the step's query so earlier lazy GPU
     work is not counted as refresh time;
   - logical bytes read from the cold tier (sum of `GroupL4Archive.total_bytes_read`
-    deltas);
+    deltas) and the time spent in those reads (`GroupL4Archive.total_read_ms` deltas),
+    so the wait splits into I/O and the rest (selection, host copies, residual);
+  - the number of selected cold token positions (cheap: set sizes only);
   - optionally the selected cold block ids per KV group
-    (`position // box_block_size`);
+    (`position // box_block_size`). Converting the position sets to block ids costs
+    milliseconds per refreshing step, so it only runs when block ids are captured or
+    positions are watched (the untimed trace pass), never in timed runs;
   - optionally the mean pre-RoPE query per KV group (`q_raw` as passed to
     `forward_chunk`, averaged over the query heads that share the group);
   - the refresh cause (`interval`, `hot_window`, `new_chunk`, `empty`, `drift` / `cap`
@@ -81,6 +85,26 @@ def _archive_bytes(state: Any) -> int:
     return total
 
 
+def _archive_read_ms(state: Any) -> float:
+    total = 0.0
+    for a in getattr(state, "l4_archives", None) or ():
+        if a is not None:
+            total += float(getattr(a, "total_read_ms", 0.0))
+    return total
+
+
+def _n_positions(p: Any) -> int:
+    if p is None:
+        return 0
+    size = getattr(p, "size", None)
+    if isinstance(size, (int, np.integer)):
+        return int(size)
+    try:
+        return len(p)
+    except TypeError:
+        return 0
+
+
 def _block_size(state: Any) -> int:
     for a in getattr(state, "l4_archives", None) or ():
         if a is not None:
@@ -142,7 +166,7 @@ class RefreshRecorder:
         self._sync = sync if sync is not None else _default_sync
         self._clock = clock
         self._layer_of: dict[int, int] = {}
-        self._open: dict[int, tuple[float, int, Any, str, str]] = {}
+        self._open: dict[int, tuple[float, int, float, Any, str, str]] = {}
         self.watch_positions: Optional[np.ndarray] = (
             None if watch_positions is None else np.unique(np.asarray(watch_positions, dtype=np.int64))
         )
@@ -201,7 +225,7 @@ class RefreshRecorder:
             pass
         self._sync(q_rot, q_raw if self.capture_queries else None)
         q_keep = q_raw if self.capture_queries else None
-        self._open[id(state)] = (self._clock(), _archive_bytes(state), q_keep, str(path), cause)
+        self._open[id(state)] = (self._clock(), _archive_bytes(state), _archive_read_ms(state), q_keep, str(path), cause)
 
     def refresh_end(self, state: Any, positions: Optional[Sequence[Any]] = None) -> None:
         if self.step is None:
@@ -209,39 +233,49 @@ class RefreshRecorder:
         opened = self._open.pop(id(state), None)
         if opened is None:
             return
-        t0, b0, q_raw, path, cause = opened
+        t0, b0, r0, q_raw, path, cause = opened
         wait_s = self._clock() - t0
         nbytes = max(0, _archive_bytes(state) - b0)
+        read_ms = max(0.0, _archive_read_ms(state) - r0)
         layer = self._layer(state)
         step = int(self.step)
+        raw = list(positions) if positions is not None else list(getattr(state, "_l4_cache_pos_sets", None) or ())
+        n_tokens = int(sum(_n_positions(p) for p in raw))
+        watching = self.watch_positions is not None and self.watch_positions.size > 0
 
+        # Timed runs stop at the cheap counters above. The position -> block id conversion
+        # below runs only for trace capture; otherwise it would land inside the timed decode
+        # step on every refreshing step.
+        n_blocks: Optional[int] = None
         pos_groups: list[Optional[np.ndarray]] = []
-        if positions is not None:
-            pos_groups = [None if p is None else _to_numpy(p).reshape(-1) for p in positions]
-        else:
-            for s in getattr(state, "_l4_cache_pos_sets", None) or ():
-                pos_groups.append(np.fromiter(s, dtype=np.int64, count=len(s)) if s else None)
-        bsz = _block_size(state)
         groups: list[list[int]] = []
-        for p in pos_groups:
-            if p is None or p.size == 0:
-                groups.append([])
+        if self.capture_block_ids or watching:
+            if positions is not None:
+                pos_groups = [None if p is None else _to_numpy(p).reshape(-1) for p in raw]
             else:
-                groups.append(np.unique(p.astype(np.int64) // bsz).tolist())
-        n_blocks = int(sum(len(g) for g in groups))
+                pos_groups = [np.fromiter(s, dtype=np.int64, count=len(s)) if s else None for s in raw]
+            bsz = _block_size(state)
+            for p in pos_groups:
+                if p is None or p.size == 0:
+                    groups.append([])
+                else:
+                    groups.append(np.unique(p.astype(np.int64) // bsz).tolist())
+            n_blocks = int(sum(len(g) for g in groups))
 
         self.events.append(
             {
                 "step": step,
                 "layer": layer,
                 "wait_s": float(wait_s),
+                "read_ms": float(read_ms),
                 "bytes": int(nbytes),
+                "n_tokens": n_tokens,
                 "n_blocks": n_blocks,
                 "path": str(path),
                 "cause": str(cause),
             }
         )
-        if self.watch_positions is not None and self.watch_positions.size:
+        if watching:
             # Diagnostic only, computed after the wait clock stopped; never fed back to selection.
             self.gold_in_ws[(step, layer)] = gold_share(state, self.watch_positions, pos_groups)
         if self.capture_block_ids:
@@ -281,16 +315,25 @@ class RefreshRecorder:
         waits = self.per_step_wait(n_steps)
         paths = sorted({e["path"] for e in self.events})
         refresh_steps = sorted({e["step"] for e in self.events})
+        wait_total = float(sum(e["wait_s"] for e in self.events))
+        read_total = float(sum(e["read_ms"] for e in self.events)) / 1000.0
+        blocks = [e["n_blocks"] for e in self.events if e["n_blocks"] is not None]
         return {
             "refresh_events": len(self.events),
             "refresh_steps": len(refresh_steps),
-            "refresh_wait_total_s": float(sum(e["wait_s"] for e in self.events)),
+            "refresh_wait_total_s": wait_total,
+            # I/O part of the wait (pread time inside GroupL4Archive); the rest is block
+            # selection, host copies and the value residual.
+            "refresh_read_total_s": read_total,
+            "refresh_other_total_s": max(0.0, wait_total - read_total),
             "refresh_wait_per_step_s": waits,
             "refresh_wait_mean_per_step_s": float(np.mean(waits)) if waits else 0.0,
             "refresh_wait_max_step_s": float(max(waits)) if waits else 0.0,
             "logical_bytes_read": int(sum(e["bytes"] for e in self.events)),
             "logical_bytes_per_step": self.per_step_bytes(n_steps),
-            "mean_blocks_per_refresh": float(np.mean([e["n_blocks"] for e in self.events])) if self.events else 0.0,
+            "mean_cold_tokens_per_refresh": float(np.mean([e["n_tokens"] for e in self.events])) if self.events else 0.0,
+            # Block counts exist only when block ids were captured (untimed trace pass).
+            "mean_blocks_per_refresh": float(np.mean(blocks)) if blocks else None,
             "decode_paths": paths,
             "refreshes_per_layer": self.refreshes_per_layer(),
             "refresh_causes": self.refresh_causes(),

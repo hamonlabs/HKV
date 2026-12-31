@@ -246,10 +246,32 @@ def test_arms_paths_and_summary_keep_drift_apart_from_fixed(tmp_path):
     assert rows[1]["recall_mean_odd"] == 1.0 and rows[1]["recall_mean_even"] is None
 
 
-def test_dry_run_includes_a_drift_arm():
+def test_dry_run_includes_a_drift_arm_in_every_suite():
     rep = bench.run_dry(None)
     assert rep["dry_run_ok"], rep
-    assert rep["drift_results"] == 2 and rep["drift_arm_ok"]
+    for suite in ("needle", "longgen", "longbench"):
+        s = rep["suites"][suite]
+        assert s["drift_results"] > 0 and s["drift_arm_ok"], (suite, s)
+
+
+def test_drift_arms_run_on_longgen_and_longbench_with_the_same_items(tmp_path):
+    for suite in ("longgen", "longbench"):
+        cfg = bench.dry_config(suite)
+        cfg.ris, cfg.drift_caps = (1, 8), (8, 32)
+        out = tmp_path / suite
+        rep = bench.run_sweep(bench.FakeBackend(cfg, out), cfg, out, lambda m: None)
+        by_arm: dict = {}
+        for r in rep["results"]:
+            by_arm.setdefault(r["arm"], set()).add(r["sample_id"])
+        assert set(by_arm) == {"1", "8", "drift_c8", "drift_c32"}
+        assert len({frozenset(v) for v in by_arm.values()}) == 1  # every arm on the same items
+        drift = [r for r in rep["results"] if r["policy"] == "drift"]
+        assert all(r["grade"]["checks"] and r["kl"].get("kl_mean") is not None for r in drift)
+        skey = bench.score_key(suite)
+        rows = {row["arm"]: row for row in rep["summary_by_ri"]}
+        assert rows["drift_c8"][skey] is not None and f"{skey}_even" in rows["drift_c8"]
+        checks = {row["arm"] for row in rep["summary_by_check"]}
+        assert {"1", "8", "drift_c8", "drift_c32", "stock_full_kv"} <= checks
 
 
 def test_bad_tau_file_fails_before_any_work(tmp_path):
@@ -330,3 +352,4 @@ def test_replay_target_interval_global_and_split_errors(tmp_path):
     assert rep["stats"]["0"]["tune"]["mean_refresh_interval"] == pytest.approx(10.0, abs=2.5)
     with pytest.raises(SystemExit):
         replay.main(["--traces", str(tmp_path / "missing"), "--out", str(out)])
+

@@ -359,5 +359,177 @@ def test_dry_run_main(tmp_path, capsys):
     assert bench.main(["--dry-run", "--out", str(tmp_path / "dry")]) == 0
     printed = capsys.readouterr().out
     assert '"dry_run_ok": true' in printed
-    rep = json.loads((tmp_path / "dry" / "results.json").read_text())
-    assert rep["config"]["mode"] == "dry-run"
+    rep = json.loads((tmp_path / "dry" / "needle" / "results.json").read_text())  # one subdirectory per suite
+    assert rep["config"]["mode"] == "dry-run" and rep["config"]["suite"] == "needle"
+    r1 = rep["results"][0]
+    assert r1["refresh"]["refresh_read_total_s"] > 0 and r1["memory"]["mx_peak_over_base_gib"] == pytest.approx(0.5)
+
+
+# ----------------------------------------------------------------------------- review round 1
+
+
+def test_timed_recorder_skips_block_id_conversion(monkeypatch):
+    """Timed runs (no block ids, nothing watched) must not convert position sets inside the step."""
+
+    def boom(*a, **kw):
+        raise AssertionError("block-id conversion ran in a timed run")
+
+    monkeypatch.setattr(prefetch_probe, "_block_size", boom)
+    monkeypatch.setattr(prefetch_probe, "_to_numpy", boom)
+    rec = RefreshRecorder(sync=lambda *a: None)
+    st = _State()
+    rec.start_step(0)
+    rec.refresh_begin(st, None)
+    st._l4_cache_pos_sets = [{0, 5, 16, 17, 40}, {3}]
+    rec.refresh_end(st)
+    rec.start_step(1)
+    rec.refresh_begin(st, None, path="generic")
+    rec.refresh_end(st, positions=[np.array([1, 2, 3]), None])
+    e0, e1 = rec.events
+    assert (e0["n_tokens"], e0["n_blocks"]) == (6, None)
+    assert (e1["n_tokens"], e1["n_blocks"]) == (3, None)
+    assert rec.block_ids == {} and rec.gold_in_ws == {}
+    s = rec.summary(2)
+    assert s["mean_blocks_per_refresh"] is None and s["mean_cold_tokens_per_refresh"] == pytest.approx(4.5)
+
+
+def test_trace_recorder_still_builds_block_ids_when_watching_only():
+    rec = RefreshRecorder(watch_positions=[16], sync=lambda *a: None)
+    st = _State()
+    rec.start_step(0)
+    rec.refresh_begin(st, None)
+    st._l4_cache_pos_sets = [{16, 17, 40}, set()]
+    rec.refresh_end(st)
+    assert rec.events[0]["n_blocks"] == 2 and rec.block_ids == {}  # counted, not stored
+    assert (0, rec.events[0]["layer"]) in rec.gold_in_ws
+
+
+def test_recorder_splits_read_time_from_wait():
+    t, clock = _fake_clock()
+    rec = RefreshRecorder(sync=lambda *a: None, clock=clock)
+    st = _State()
+    st.l4_archives[0].total_read_ms = 100.0  # reads before the step are not counted
+    rec.start_step(0)
+    rec.refresh_begin(st, None)
+    t[0] += 0.5
+    st.l4_archives[0].total_read_ms += 300.0
+    rec.refresh_end(st)
+    rec.start_step(1)
+    rec.refresh_begin(st, None)
+    t[0] += 0.25
+    st.l4_archives[0].total_read_ms += 50.0
+    rec.refresh_end(st)
+    assert [e["read_ms"] for e in rec.events] == pytest.approx([300.0, 50.0])
+    s = rec.summary(2)
+    assert s["refresh_read_total_s"] == pytest.approx(0.35)
+    assert s["refresh_other_total_s"] == pytest.approx(0.75 - 0.35)
+
+
+class _FakeMx:
+    """Just enough of mlx.core for MLXBackend.decode, on numpy."""
+
+    int32 = np.int32
+    float32 = np.float32
+
+    def __init__(self, calls: list, active: int, peak: int) -> None:
+        self.calls, self.active, self.peak = calls, active, peak
+
+    def array(self, x, dtype=None):
+        return np.asarray(x, dtype=dtype)
+
+    def argmax(self, x):
+        return np.argmax(x)
+
+    def eval(self, *a):
+        return None
+
+    def clear_cache(self):
+        self.calls.append("clear")
+
+    def get_active_memory(self):
+        self.calls.append("active")
+        return self.active
+
+    def reset_peak_memory(self):
+        self.calls.append("reset")
+
+    def get_peak_memory(self):
+        return self.peak
+
+
+def _mlx_backend(tmp_path, calls, active, peak):
+    from types import SimpleNamespace
+
+    b = object.__new__(bench.MLXBackend)
+    b.mx = _FakeMx(calls, active, peak)
+    b.hkv = SimpleNamespace(load_session=lambda sdir, refresh_interval: calls.append("load") or [],
+                            close_cache=lambda c: None)
+    b.cfg = _cfg(evict_cache=False)
+    b.out = tmp_path
+    b.log = lambda m: None
+    b.eos = set()
+    b.model = lambda x, cache=None: np.eye(8, dtype=np.float32)[(int(np.asarray(x).reshape(-1)[0]) + 1) % 8][None, None, :]
+    b.tokenizer = SimpleNamespace(decode=lambda toks, skip_special_tokens=True: " ".join(map(str, toks)))
+    return b
+
+
+def test_mlx_decode_reports_peak_over_base(tmp_path):
+    gib = 2**30
+    item = {"task": "niah_multikey_2", "sample_idx": 0, "target_tokens": 4096, "gold": ["3"]}
+    pre = {"prompt_tokens": 4096, "prefill_s": 1.0}
+    out = []
+    # Sample 1: only the attached model is resident. Sample 2: the stock model copy is kept too.
+    for active, peak in ((5 * gib, int(5.75 * gib)), (int(9.5 * gib), int(10.25 * gib))):
+        calls: list = []
+        dec = _mlx_backend(tmp_path, calls, active, peak).decode("s", 8, first_token=1, max_new_tokens=4)
+        assert calls.index("active") < calls.index("reset") < calls.index("load")  # base taken before the session opens
+        assert dec.mx_base_bytes == active and dec.tokens == [1, 2, 3, 4]
+        rec = bench.build_result(sid="s", item=item, ri=8, pre=pre, dec=dec, score=1.0, kl=None, kl_note="",
+                                 prefill_reused=True)
+        assert bench.validate_result(rec) == []
+        out.append(rec["memory"])
+    assert out[0]["mx_peak_gib"] == pytest.approx(5.75) and out[1]["mx_peak_gib"] == pytest.approx(10.25)
+    assert out[0]["mx_peak_over_base_gib"] == pytest.approx(0.75) == out[1]["mx_peak_over_base_gib"]
+    assert out[1]["mx_base_gib"] == pytest.approx(9.5) and "stock_full_kv" in out[1]["note"]
+    row = bench.csv_row(rec)
+    assert row["mx_peak_over_base_gib"] == pytest.approx(0.75) and row["mx_base_gib"] == pytest.approx(9.5)
+
+
+def test_decode_rates_drop_warmup_step():
+    r = bench.decode_rates([1.0, 0.1, 0.1, 0.2])
+    assert r["decode_tps"] == pytest.approx(3 / 0.4)
+    assert r["decode_tps_median"] == pytest.approx(10.0)
+    assert r["decode_tps_all_steps"] == pytest.approx(4 / 1.4)
+    assert r["decode_warmup_steps_excluded"] == 1
+    assert bench.decode_rates([0.5])["decode_tps"] == pytest.approx(2.0)  # one step: nothing dropped
+    assert bench.decode_rates([])["decode_tps"] == 0.0
+
+
+def _dec(logical: int, phys):
+    return bench.DecodeOut(tokens=[1, 2, 3], step_s=[1.0, 0.1], logits=None, text="1 2 3",
+                           refresh={"logical_bytes_read": logical, "refresh_wait_total_s": 0.1,
+                                    "refresh_read_total_s": 0.05, "refresh_wait_per_step_s": [0.1, 0.0]},
+                           block_ids=None, queries=None, gold=None, mx_peak_bytes=None, rss_peak_bytes=0,
+                           io={"sys_read_bytes": phys, "proc_read_ops": 0}, evicted_files=0)
+
+
+def test_cache_warning_when_reads_were_not_from_ssd():
+    item = {"task": "niah_multikey_2", "sample_idx": 0, "target_tokens": 4096, "gold": ["3"]}
+    pre = {"prompt_tokens": 4096, "prefill_s": 1.0}
+    big = 100 * 2**20
+
+    def result(logical, phys):
+        return bench.build_result(sid="s", item=item, ri=8, pre=pre, dec=_dec(logical, phys), score=1.0, kl=None,
+                                  kl_note="", prefill_reused=True)
+
+    cached = result(big, 0)
+    assert cached["io"]["cache_verdict"].startswith("file cache")
+    assert cached["io"]["cache_warning"].startswith("WARNING:")
+    assert result(big, None)["io"]["cache_warning"] is not None  # no OS counter: cannot prove SSD
+    assert result(big, big)["io"]["cache_warning"] is None  # ssd verdict
+    assert result(bench.CACHE_WARN_BYTES, 0)["io"]["cache_warning"] is None  # small reads: no noise
+    assert bench.csv_row(cached)["cache_warning"].startswith("WARNING:")
+    lines: list = []
+    bench._log_result(lines.append, cached)
+    assert len(lines) == 2 and "WARNING: cache_verdict" in lines[1]
+    assert cached["decode_tps"] == pytest.approx(10.0)  # step 0 left out
