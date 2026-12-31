@@ -7,6 +7,7 @@ arms and the offline tau replay on synthetic RI=1 traces.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import random
@@ -272,6 +273,24 @@ def test_drift_arms_run_on_longgen_and_longbench_with_the_same_items(tmp_path):
         assert rows["drift_c8"][skey] is not None and f"{skey}_even" in rows["drift_c8"]
         checks = {row["arm"] for row in rep["summary_by_check"]}
         assert {"1", "8", "drift_c8", "drift_c32", "stock_full_kv"} <= checks
+
+
+def test_overhead_control_tau_1e9_refreshes_exactly_like_fixed(tmp_path):
+    # the cto overhead-control smoke: --smoke --ri 1 8 --drift-caps 8 --tau 1e9
+    cfg = bench.smoke_config(bench.parse_args(["--smoke", "--ri", "1", "8", "--drift-caps", "8", "--tau", "1e9"]),
+                             "needle")
+    tau = bench.tau_config(cfg)
+    b = bench.FakeBackend(cfg, tmp_path)
+    stream = [5] * 41  # teacher-forced, so both arms run the same 40 steps (the fake queries jump every 6)
+    fixed = b.decode("s", 8, first_token=5, max_new_tokens=41, teacher_tokens=stream, policy="fixed")
+    drift = b.decode("s", 8, first_token=5, max_new_tokens=41, teacher_tokens=stream, policy="drift", tau=tau)
+    assert len(drift.step_s) == len(fixed.step_s) == 40
+    assert drift.refresh["refresh_event_log"] == [
+        [s, l, "cap" if c == "interval" else c] for s, l, c in fixed.refresh["refresh_event_log"]]
+    assert "drift" not in drift.refresh["refresh_causes"] and drift.refresh["refresh_causes"]["cap"] > 0
+    loose = b.decode("s", 8, first_token=5, max_new_tokens=41, teacher_tokens=stream, policy="drift",
+                     tau=bench.tau_config(dataclasses.replace(cfg, tau=0.2)))
+    assert loose.refresh["refresh_causes"].get("drift", 0) > 0  # the same queries do trip a normal tau
 
 
 # ------------------------------------------------------------------------- cache deep copy
