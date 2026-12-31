@@ -274,6 +274,78 @@ def test_drift_arms_run_on_longgen_and_longbench_with_the_same_items(tmp_path):
         assert {"1", "8", "drift_c8", "drift_c32", "stock_full_kv"} <= checks
 
 
+# ------------------------------------------------------------------------- cache deep copy
+
+
+def test_policy_clone_is_fresh_and_keeps_settings():
+    pol = _drift_policy(tau=0.07, n_kv=2)
+    pol.should_refresh(True, 0, 8, _q(0))
+    pol.should_refresh(False, 1, 8, _q(0))  # schedules a pending drift
+    assert pol._ref is not None and pol._pending is not None
+    c = pol.clone()
+    assert c is not pol and isinstance(c, rp.DriftPolicy)
+    assert (c.tau, c.n_kv, c.eps, c._schedule, c._f32) == (pol.tau, pol.n_kv, pol.eps, pol._schedule, pol._f32)
+    assert c._ref is None and c._pending is None and c.last_drift is None and c.last_cause is None
+    f = rp.FixedPolicy()
+    assert isinstance(f.clone(), rp.FixedPolicy) and f.clone() is not f
+
+
+def _gqa_deepcopy_fn():
+    """HorizonGQACache.__deepcopy__ from horizonkv/gqa_cache.py, compiled on its own: the module
+    imports MLX at the top, so on Linux the method runs against stub arrays and archives."""
+    import ast
+    import copy as _copy
+
+    src = (REPO_ROOT / "horizonkv" / "gqa_cache.py").read_text(encoding="utf-8")
+    cls = next(n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "HorizonGQACache")
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__deepcopy__")
+    fn.returns = None
+    fn.args.args[0].annotation = fn.args.args[1].annotation = None
+
+    class HorizonGQACache:  # what the method instantiates via __new__
+        pass
+
+    ns = {"copy": _copy, "HorizonGQACache": HorizonGQACache, "_clone_l4_archive": lambda a: a,
+          "mx": type("MX", (), {"contiguous": staticmethod(lambda x: x)})}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "gqa_cache.__deepcopy__", "exec"), ns)
+    return ns["__deepcopy__"]
+
+
+class _LayerState:
+    def __init__(self, policy):
+        for name in ("l4_archives", "ep_k", "ep_v", "ep_ks", "ep_vs", "ep_pos", "ep_score", "hh_k", "hh_v",
+                     "hh_ks", "hh_vs", "hh_pos", "hh_score", "K_ep_g", "K_hh_g"):
+            setattr(self, name, [])
+        self._rng = random.Random(0)
+        self._l4_cache = ("pack",)
+        self.refresh_policy = policy
+
+    def _clear_l4_cache(self):
+        self._l4_cache = None
+
+
+def test_gqa_cache_deepcopy_gives_each_clone_its_own_policy():
+    deepcopy = _gqa_deepcopy_fn()
+    pol = _drift_policy(tau=0.05)
+    pol.should_refresh(True, 0, 8, _q(0))
+    cache = type("Cache", (), {})()
+    cache.n_q, cache.n_kv, cache.head_dim, cache.layer_idx, cache.cfg = 4, 2, 8, 3, None
+    cache._io_error, cache._session_health = None, [None]
+    cache.layer_state = _LayerState(pol)
+    clones = [deepcopy(cache, {}) for _ in range(2)]
+    p1, p2 = (c.layer_state.refresh_policy for c in clones)
+    assert p1 is not pol and p2 is not pol and p1 is not p2
+    assert p1.tau == p2.tau == 0.05 and p1._ref is None
+    assert cache.layer_state.refresh_policy is pol and pol._ref is not None  # original untouched
+    assert clones[0].layer_state._l4_cache is None
+    # driving one clone's policy leaves the other's and the original's state alone
+    p1.should_refresh(True, 0, 8, _q(3))
+    assert p2._ref is None and np.allclose(pol._ref, pol.group_mean(_q(0)))
+    cache.layer_state.refresh_policy = rp.FixedPolicy()
+    fixed_clone = deepcopy(cache, {}).layer_state.refresh_policy
+    assert isinstance(fixed_clone, rp.FixedPolicy) and fixed_clone is not cache.layer_state.refresh_policy
+
+
 def test_bad_tau_file_fails_before_any_work(tmp_path):
     bad = tmp_path / "tau.json"
     bad.write_text("{}")

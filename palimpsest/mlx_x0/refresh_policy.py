@@ -72,6 +72,10 @@ class FixedPolicy:
             return True
         return False
 
+    def clone(self) -> "FixedPolicy":
+        """A fresh policy with the same settings and no state (for a cache's deep copy)."""
+        return FixedPolicy()
+
 
 def _mlx_helpers() -> tuple[Callable[[Any], None], Any]:
     import mlx.core as mx  # deferred: only reached when DriftPolicy runs on MLX
@@ -167,6 +171,13 @@ class DriftPolicy:
         self._ref = q
         self.last_cause = cause
         return True
+
+    def clone(self) -> "DriftPolicy":
+        """A fresh policy with the same tau, groups and helpers, and no drift state.
+
+        A cache's deep copy clears its L4 working set, so the clone must not share (or
+        inherit) the reference query or the pending drift of the original."""
+        return DriftPolicy(self.tau, self.n_kv, schedule=self._schedule, float32=self._f32, eps=self.eps)
 
 
 Policy = Union[FixedPolicy, DriftPolicy]
