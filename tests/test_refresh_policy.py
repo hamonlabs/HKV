@@ -425,3 +425,15 @@ def test_replay_target_interval_global_and_split_errors(tmp_path):
     with pytest.raises(SystemExit):
         replay.main(["--traces", str(tmp_path / "missing"), "--out", str(out)])
 
+
+def test_replay_warns_when_tau_is_low_enough_to_pass_the_time_budget(tmp_path, capsys):
+    _write_trace(tmp_path, "smoke-s0", 0, {0, 1, 2})
+    out = tmp_path / "t.json"
+    # a tiny tau: query noise alone passes it, so every layer refreshes about every other step
+    assert replay.main(["--traces", str(tmp_path), "--out", str(out), "--split", "all", "--grid", "0.0001"]) == 0
+    rep = json.loads(out.read_text())
+    assert rep["warnings"] and "rerun the same command" in rep["warnings"][0]
+    assert "WARNING: low tau" in capsys.readouterr().out
+    assert replay.main(["--traces", str(tmp_path), "--out", str(out), "--split", "all", "--grid", "1.5"]) == 0
+    assert json.loads(out.read_text())["warnings"] == []
+    assert "WARNING" not in capsys.readouterr().out

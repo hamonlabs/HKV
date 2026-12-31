@@ -195,6 +195,23 @@ def choose(stats: dict[float, dict[str, Any]], *, max_stale: float, target_inter
     return taus[0], f"no tau met stale share <= {max_stale:g}; smallest grid value"
 
 
+# A drift arm whose layers refresh about this often or more is close to RI=1 in speed.
+LOW_INTERVAL_WARN = 4.0
+
+
+def runtime_warnings(per_layer: dict[str, Any]) -> list[str]:
+    """Warn when the chosen tau makes the drift arms refresh almost every step: the benchmark's
+    runtime estimate and time budget assume a drift arm runs about as fast as fixed RI = cap."""
+    low = sorted((int(l) for l, st in per_layer.items()
+                  if st["tune"]["mean_refresh_interval"] is not None
+                  and st["tune"]["mean_refresh_interval"] < LOW_INTERVAL_WARN), key=int)
+    if not low:
+        return []
+    return [f"low tau: layers {low} refresh about every {LOW_INTERVAL_WARN:g} steps or more often on the tuning "
+            f"samples, so each drift arm can run close to RI=1 speed and a suite can pass its time budget. "
+            f"The benchmark then stops cleanly (exit code 3); rerun the same command and it resumes."]
+
+
 def split(traces: Sequence[SampleTrace], which: str) -> list[SampleTrace]:
     if which == "all":
         return list(traces)
@@ -249,6 +266,7 @@ def run(root: Path, *, cap: int, min_overlap: float, max_stale: float, target_in
     return {
         "format": TAU_FORMAT,
         "default": float(default),
+        "warnings": runtime_warnings(per_layer),
         "per_layer": {} if global_tau else {str(l): float(chosen[l]) for l in layers},
         "selection": {
             "rule": rule,
@@ -302,6 +320,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  layer {layer:>3}: tau {st['tau']:<6g} tune interval={_f(t['mean_refresh_interval'])} "
               f"stale={_f(t['stale_share'])} | held-out interval={_f(h.get('mean_refresh_interval'))} "
               f"stale={_f(h.get('stale_share'))}")
+    for w in rep["warnings"]:
+        print(f"WARNING: {w}")
     return 0
 
 
