@@ -32,6 +32,7 @@ from palimpsest.mlx_x0.admission_gate import (
 from palimpsest.mlx_x0.flash_decode import flash_decode_int8_metal
 from palimpsest.mlx_x0.kernels import gated_delta_adm_metal, gated_delta_scan_metal
 from palimpsest.mlx_x0.l4_archive import GroupL4Archive, L4Config, select_l4_groups
+from palimpsest.mlx_x0 import prefetch_probe as _probe
 
 NovMode = Literal["kept", "sm_lev", "reservoir", "none"]
 SlotSpec = Union[list[int], list[list[int]]]
@@ -589,7 +590,8 @@ class X0LayerState:
                 total += int(arr.nbytes)
         return int(total)
 
-    def _clear_l4_cache(self) -> None:
+    def _clear_l4_cache(self, cause: str = "other") -> None:
+        self._l4_clear_cause = cause  # read only by the opt-in prefetch_probe recorder
         self._l4_cache = None
         self._l4_cache_pos_sets = [set() for _ in range(self.n_kv)]
         self._l4_cache_age = 0
@@ -1020,8 +1022,12 @@ class X0LayerState:
             if self.has_l4 and self.cfg.l4_cfg is not None:
                 ref_int = max(1, int(self.cfg.l4_cfg.refresh_interval))
                 did_refresh = False
+                _rec = None
                 q_np_shared: Optional[np.ndarray] = None
                 if self._l4_cache is None or self._l4_cache_age >= ref_int:
+                    _rec = _probe._ACTIVE  # opt-in refresh recorder; None by default
+                    if _rec is not None:
+                        _rec.refresh_begin(self, q_rot, q_raw, "flash")
                     q_np_shared = np.array(q_rot.astype(mx.float32))
                     self._l4_cache = self._query_l4_packed(
                         q_rot, top_tokens=self.cfg.l4_cfg.effective_top_tokens(), q_np=q_np_shared
@@ -1052,6 +1058,8 @@ class X0LayerState:
                         s_t = mx.sum(q_f32 * self._l4_res_k, axis=-1) * attn_scale
                         res_v_in = self._l4_res_v
                         res_lz_in = self._l4_res_log_neff + s_t
+                if _rec is not None:
+                    _rec.refresh_end(self)
             else:
                 l4_pack = None
             l2_k_in = self._l2_k if self._l2_k is not None else mx.zeros((0, d), dtype=mx.int8)
@@ -1113,6 +1121,9 @@ class X0LayerState:
                 and C > 1
             )
             if query_l4 and self.has_l4 and self.cfg.l4_cfg is not None:
+                _rec = _probe._ACTIVE if C == 1 else None  # opt-in recorder; this path queries every step
+                if _rec is not None:
+                    _rec.refresh_begin(self, q_rot, q_raw, "generic")
                 q_all_np = np.array(q_rot_f)  # (H, C, d)
                 k_pq = int(self.cfg.l4_cfg.k_per_query)
                 elo = int(self.cfg.l4_cfg.expand_lo)
@@ -1127,6 +1138,8 @@ class X0LayerState:
                         if res_c is not None:
                             l4_chunk_pages[g] = res_c[:5]
                             l4_chunk_masks[g] = res_c[5]
+                if _rec is not None:
+                    _rec.refresh_end(self, positions=[p[4] if p is not None else None for p in l4_chunk_pages])
             elif l4_guide:
                 # Sample causal anchor positions across the chunk; token i only attends to latest anchor <= i!
                 stride_q = max(1, C // 4)
@@ -1618,7 +1631,7 @@ class X0LayerState:
                                 np.concatenate(sp_p, axis=0) if len(sp_p) > 1 else sp_p[0],
                             )
                 if l4_invalidated:
-                    self._clear_l4_cache()
+                    self._clear_l4_cache("hot_window")
 
             self.ring_k = comb_k[:, n_exit:, :]
             self.ring_v = comb_v[:, n_exit:, :]
@@ -1689,11 +1702,11 @@ class X0LayerState:
                     self._l4_res_v = None
                     self._l4_res_log_neff = None
                 else:
-                    self._clear_l4_cache()
+                    self._clear_l4_cache("new_chunk")
             else:
-                self._clear_l4_cache()
+                self._clear_l4_cache("new_chunk")
         elif C > 1 and not query_l4 and self._l4_cache is not None:
-            self._clear_l4_cache()
+            self._clear_l4_cache("new_chunk")
 
         if delta_out is not None:
             if self.cfg.delta_rel_cap > 0.0:
