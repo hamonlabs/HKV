@@ -233,6 +233,8 @@ def test_trace_files_roundtrip(tmp_path):
 def test_evict_file_cache_does_not_change_data(tmp_path, method):
     if method == "fadvise" and not hasattr(__import__("os"), "posix_fadvise"):
         pytest.skip("no posix_fadvise")
+    if method == "msync" and sys.platform == "win32":
+        pytest.skip("msync is POSIX-only (the benchmark targets macOS)")
     f = tmp_path / "x.blk"
     data = bytes(range(256)) * 64
     f.write_bytes(data)
