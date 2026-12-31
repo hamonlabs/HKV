@@ -23,10 +23,20 @@ Unattended and resumable: one result file per (refresh_interval, sample) under
 `<out>/results/`; finished ones are skipped on rerun. Outputs: `results.json`,
 `summary.csv`, `summary_by_ri.csv`, `bench.log` in `--out`.
 
+Suites (`--suite`, each into its own --out, each with its own time budget):
+  needle      RULER needle-in-a-haystack (default; the description above).
+  longgen     ~512-token free-running answers over a ~128K document (script 54's builder and
+              graders): code with unit tests, active vs superseded values, multi-hop. Adds a
+              per-item `grade` (checks) and `summary_by_check.csv`.
+  longbench   LongBench v2 items whose prompt fits the window (script 58's template, extractor
+              and stratified selection, pinned dataset); accuracy per arm.
+
 Modes:
-  --smoke     tiny model, ~4K tokens, RI 1 and 8 (a few minutes): proves the setup.
-  --dry-run   no MLX: runs the full pipeline against a fake backend (CI / Linux).
-  --fetch-models  download the pinned model snapshots into --models-dir.
+  --smoke     tiny model, short prompts, RI 1 and 8 (a few minutes): proves the setup, all
+              three suites (one subdirectory each) unless --suite is given.
+  --dry-run   no MLX: runs every suite against a fake backend (CI / Linux).
+  --fetch-models  download the pinned model snapshots (and with `all`/`data` the pinned
+              LongBench v2 data.json) into --models-dir.
 """
 
 from __future__ import annotations
@@ -40,6 +50,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -82,8 +93,19 @@ CSV_COLUMNS = (
     "refresh_wait_mean_per_step_s", "refresh_wait_max_step_s", "logical_bytes_read",
     "physical_bytes_read_system", "physical_read_ops_process", "cache_verdict", "cache_warning",
     "kl_mean", "kl_max", "top1_agree", "kl_positions", "mx_peak_gib", "mx_base_gib", "mx_peak_over_base_gib",
-    "rss_peak_gib", "decode_paths",
+    "rss_peak_gib", "decode_paths", "suite", "sample_idx", "grade_checks",
 )
+# Per-suite defaults (item counts, answer length, hard stop) for the full runs. The ETA model
+# puts needle at ~115 min, longgen at ~75 min and longbench at ~40 min on an M5 Pro class Mac.
+SUITE_DEFAULTS = {
+    "needle": {"time_budget_min": 175.0},
+    "longgen": {"items": 4, "max_new_tokens": 512, "time_budget_min": 90.0},
+    "longbench": {"items": 8, "max_new_tokens": 32, "time_budget_min": 60.0, "min_tokens": 64000},
+}
+SMOKE_SUITE_DEFAULTS = {
+    "longgen": {"items": 1, "max_new_tokens": 64, "target_tokens": 4096, "tasks": ("multihop_correction",)},
+    "longbench": {"items": 1, "max_new_tokens": 16, "target_tokens": 16384, "min_tokens": 0},
+}
 # A run that read more than this from the cold tier without an `ssd` verdict gets a WARNING.
 CACHE_WARN_BYTES = 64 * 2**20
 MEMORY_NOTE = (
@@ -98,20 +120,32 @@ MEMORY_NOTE = (
 # Reuse of script 58 (RULER builders + grader)
 # --------------------------------------------------------------------------------------
 
-_B58: Any = None
+_TASKS: Any = None
+
+
+def tasks_mod() -> Any:
+    """scripts/hamon_bench_tasks.py: longgen + longbench builders and graders (no MLX)."""
+    global _TASKS
+    if _TASKS is None:
+        name = "hkv_hamon_bench_tasks"
+        if name in sys.modules:
+            _TASKS = sys.modules[name]
+        else:
+            spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "scripts" / "hamon_bench_tasks.py")
+            assert spec is not None and spec.loader is not None
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            _TASKS = mod
+    return _TASKS
 
 
 def bench58() -> Any:
     """Import scripts/58_bench_ruler_longbench_v2.py (its file name is not a valid module name)."""
-    global _B58
-    if _B58 is None:
-        path = REPO_ROOT / "scripts" / "58_bench_ruler_longbench_v2.py"
-        spec = importlib.util.spec_from_file_location("hkv_bench58", path)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        _B58 = mod
-    return _B58
+    return tasks_mod().bench58()
+
+
+SUITES = ("needle", "longgen", "longbench")
 
 
 # --------------------------------------------------------------------------------------
@@ -482,6 +516,12 @@ class SweepConfig:
     est_save_s: float = 40.0
     est_load_s: float = 5.0
     est_decode_tps: tuple[tuple[int, float], ...] = ((1, 3.0), (8, 6.0), (16, 8.0), (32, 9.0))
+    # Suites: needle (RULER NIAH, default), longgen (script 54 style), longbench (LongBench v2)
+    suite: str = "needle"
+    n_items: Optional[int] = None  # longgen / longbench item count
+    longbench_min_tokens: int = 64000
+    longbench_data: Optional[str] = None
+    models_dir: Optional[str] = None
 
 
 def ordered_ris(ris: Sequence[int]) -> list[int]:
@@ -491,8 +531,26 @@ def ordered_ris(ris: Sequence[int]) -> list[int]:
 
 
 def plan_samples(cfg: SweepConfig) -> list[tuple[str, int]]:
-    """Interleave tasks so a partial run still covers every task."""
+    """Interleave tasks so a partial run still covers every task (longgen: first `n_items`;
+    longbench plans come from the backend's item selection)."""
+    if cfg.suite == "longgen":
+        n = int(cfg.n_items or 0)
+        per = math.ceil(n / max(1, len(cfg.tasks)))
+        return [(t, i) for i in range(per) for t in cfg.tasks][:n]
     return [(t, i) for i in range(cfg.samples_per_task) for t in cfg.tasks]
+
+
+def grade_item(cfg: SweepConfig, item: dict[str, Any], text: str,
+               tokens: Optional[Sequence[int]] = None) -> tuple[float, Optional[dict[str, Any]]]:
+    """(score, grade). needle: RULER recall, no grade dict; longgen: script 54 graders;
+    longbench: script 58 answer extractor vs the gold letter."""
+    if cfg.suite == "longgen":
+        g = tasks_mod().grade_longgen(item["task"], text, tokens)
+        return float(g["score"]), g
+    if cfg.suite == "longbench":
+        g = tasks_mod().grade_longbench(text, item["gold"])
+        return float(g["score"]), g
+    return float(bench58().score_ruler_prediction(text, item["gold"])), None
 
 
 def task_max_new_tokens(task: str, cfg: SweepConfig) -> int:
@@ -510,11 +568,12 @@ def _decode_tps_for(cfg: SweepConfig, ri: int) -> float:
     return best
 
 
-def estimate_sample_s(cfg: SweepConfig, task: str) -> float:
+def estimate_sample_s(cfg: SweepConfig, task: str, prompt_tokens: Optional[int] = None) -> float:
     """Pessimistic seconds for one sample: prefill + save + every RI (full answer length)."""
     gen = task_max_new_tokens(task, cfg)
     kl_n = min(gen, cfg.kl_max_tokens)
-    total = cfg.target_tokens / cfg.est_prefill_tps + cfg.est_save_s
+    n_prompt = int(prompt_tokens or cfg.target_tokens)
+    total = n_prompt / cfg.est_prefill_tps + cfg.est_save_s * min(1.0, n_prompt / max(1, cfg.target_tokens))
     for ri in ordered_ris(cfg.ris):
         total += cfg.est_load_s + gen / _decode_tps_for(cfg, ri)
         if ri == 1:  # untimed trace pass (teacher-forced, with capture)
@@ -522,16 +581,47 @@ def estimate_sample_s(cfg: SweepConfig, task: str) -> float:
         elif 1 in cfg.ris:
             total += cfg.est_load_s + kl_n / _decode_tps_for(cfg, ri)
     if cfg.stock_arm:
-        total += cfg.target_tokens / cfg.est_stock_prefill_tps + gen / cfg.est_stock_decode_tps
+        total += n_prompt / cfg.est_stock_prefill_tps + gen / cfg.est_stock_decode_tps
     return total
 
 
-def estimate_runtime_s(cfg: SweepConfig, todo: Sequence[tuple[str, int]]) -> float:
-    return float(sum(estimate_sample_s(cfg, t) for t, _ in todo)) + 60.0  # + model load
+def estimate_runtime_s(cfg: SweepConfig, todo: Sequence[tuple[str, int]],
+                       prompt_tokens: Optional[dict[tuple[str, int], int]] = None) -> float:
+    toks = prompt_tokens or {}
+    return float(sum(estimate_sample_s(cfg, t, toks.get((t, i))) for t, i in todo)) + 60.0  # + model load
 
 
-def full_config(args: argparse.Namespace) -> SweepConfig:
-    return SweepConfig(
+def _suite_fields(args: argparse.Namespace, suite: str, smoke: bool) -> dict[str, Any]:
+    """Config fields that differ per suite (needle keeps the pre-suite defaults exactly)."""
+    if suite == "needle":
+        return {}
+    d = {**SUITE_DEFAULTS[suite], **(SMOKE_SUITE_DEFAULTS[suite] if smoke else {})}
+    tm = tasks_mod()
+    if suite == "longgen":
+        tasks = tuple(args.longgen_tasks or d.get("tasks") or tm.LONGGEN_DEFAULT_TASKS)
+        items = args.longgen_items
+    else:
+        tasks = (tm.LONGBENCH_TASK,)
+        items = args.longbench_items
+    fields: dict[str, Any] = {
+        "suite": suite,
+        "tasks": tasks,
+        "n_items": int(items if items is not None else d["items"]),
+        "max_new_tokens": args.max_new_tokens if args.max_new_tokens is not None else d["max_new_tokens"],
+        "longbench_min_tokens": int(args.longbench_min_tokens if args.longbench_min_tokens is not None
+                                    else d.get("min_tokens", 64000)),
+        "longbench_data": args.longbench_data,
+        "models_dir": args.models_dir,
+    }
+    if smoke:
+        fields["target_tokens"] = args.target_tokens or d["target_tokens"]
+    elif args.time_budget_min is None:
+        fields["time_budget_min"] = d["time_budget_min"]
+    return fields
+
+
+def full_config(args: argparse.Namespace, suite: str = "needle") -> SweepConfig:
+    cfg = SweepConfig(
         mode="full",
         model=args.model or FULL_MODEL,
         target_tokens=args.target_tokens or FULL_TARGET_TOKENS,
@@ -549,10 +639,11 @@ def full_config(args: argparse.Namespace) -> SweepConfig:
         evict_cache=not args.no_evict,
         stock_arm=not args.no_stock,
     )
+    return dataclasses.replace(cfg, **_suite_fields(args, suite, smoke=False))
 
 
-def smoke_config(args: argparse.Namespace) -> SweepConfig:
-    return SweepConfig(
+def smoke_config(args: argparse.Namespace, suite: str = "needle") -> SweepConfig:
+    cfg = SweepConfig(
         mode="smoke",
         model=args.model or SMOKE_MODEL,
         target_tokens=args.target_tokens or 4096,
@@ -576,6 +667,20 @@ def smoke_config(args: argparse.Namespace) -> SweepConfig:
         est_load_s=1.0,
         est_decode_tps=((1, 20.0), (8, 40.0)),
     )
+    return dataclasses.replace(cfg, **_suite_fields(args, suite, smoke=True))
+
+
+def suites_to_run(args: argparse.Namespace) -> list[str]:
+    """--suite picks one suite; without it a full run is needle only (unchanged command) and
+    --smoke / --dry-run cover all three suites."""
+    if args.suite:
+        return [args.suite]
+    return list(SUITES) if (args.smoke or args.dry_run) else ["needle"]
+
+
+def suite_out(root: Path, suite: str, n_suites: int) -> Path:
+    """One suite: --out as given. Several (smoke / dry-run): one subdirectory per suite."""
+    return root if n_suites == 1 else root / suite
 
 
 # --------------------------------------------------------------------------------------
@@ -625,8 +730,62 @@ class Backend:
     def describe(self) -> dict[str, Any]:
         raise NotImplementedError
 
+    def plan(self, cfg: SweepConfig, out: Path, log: Callable[[str], None]) -> list[tuple[str, int]]:
+        """(task, sample_idx) pairs to run. longbench: the selected LongBench v2 items."""
+        if cfg.suite == "longbench":
+            return [(tasks_mod().LONGBENCH_TASK, int(s["sample_idx"])) for s in self.longbench_selection(cfg, out, log)]
+        return plan_samples(cfg)
+
+    def planned_tokens(self) -> dict[tuple[str, int], int]:
+        """Known prompt sizes per planned item (for the ETA); empty = use target_tokens."""
+        sel = getattr(self, "_lb_sel", None) or []
+        return {(tasks_mod().LONGBENCH_TASK, int(s["sample_idx"])): int(s["prompt_tokens"]) for s in sel}
+
     def build_item(self, task: str, idx: int) -> dict[str, Any]:
         raise NotImplementedError
+
+    # ---- longbench data (shared by the MLX and fake backends) ----
+
+    def longbench_raw(self, cfg: SweepConfig, log: Callable[[str], None]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        raise NotImplementedError
+
+    def count_prompt_tokens(self, prompt: str) -> int:
+        raise NotImplementedError
+
+    def longbench_selection(self, cfg: SweepConfig, out: Path, log: Callable[[str], None]) -> list[dict[str, Any]]:
+        """Select once and cache in <out>/longbench_selection.json, so a rerun neither re-tokenizes
+        the dataset nor picks different items. A cache made with other parameters is refused."""
+        tm = tasks_mod()
+        params = {"n_items": int(cfg.n_items or 0), "min_tokens": int(cfg.longbench_min_tokens),
+                  "max_tokens": int(cfg.target_tokens), "max_new_tokens": int(task_max_new_tokens(tm.LONGBENCH_TASK, cfg)),
+                  "model": cfg.model, "revision": tm.LONGBENCH_REVISION}
+        raw, source = self.longbench_raw(cfg, log)
+        by_id = {str(r["_id"]): r for r in raw}
+        path = out / "longbench_selection.json"
+        cached = read_json(path)
+        if isinstance(cached, dict) and cached.get("items") is not None:
+            if cached.get("params") != params:
+                raise SystemExit(f"{path} was made with other settings ({cached.get('params')}); use a new --out "
+                                 f"for these settings ({params}).")
+            sel = list(cached["items"])
+            log(f"LongBench v2: reusing the selection of {len(sel)} items from {path.name}.")
+        else:
+            window = params["max_tokens"]
+            sel = tm.select_longbench(raw, self.count_prompt_tokens, n_items=params["n_items"],
+                                      min_tokens=params["min_tokens"], max_tokens=window)
+            atomic_write_json(path, {"params": params, "source": source, "items": sel})
+            log(f"LongBench v2: selected {len(sel)} of {len(raw)} items with {params['min_tokens']}..{window} prompt "
+                f"tokens (domains: {sorted({s['domain'] for s in sel})}).")
+            if len(sel) < params["n_items"]:
+                log(f"LongBench v2: only {len(sel)} items fit (asked for {params['n_items']}).")
+        missing = [s["_id"] for s in sel if s["_id"] not in by_id]
+        if missing:
+            raise SystemExit(f"LongBench v2 items {missing} are not in the data file; use a new --out.")
+        self._lb_sel = sel
+        self._lb_items = {int(s["sample_idx"]): tm.longbench_item(by_id[s["_id"]], s, target_tokens=cfg.target_tokens,
+                                                                  max_new_tokens=params["max_new_tokens"])
+                          for s in sel}
+        return sel
 
     def prepare(self, sid: str, item: dict[str, Any]) -> dict[str, Any]:
         """Prefill + save the session once (or reuse a saved one). Returns prefill info."""
@@ -696,14 +855,21 @@ def build_result(
     kl: Optional[dict[str, Any]],
     kl_note: str,
     prefill_reused: bool,
+    grade: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     steps = len(dec.step_s)
     logical = int(dec.refresh.get("logical_bytes_read", 0))
     phys = dec.io.get("sys_read_bytes")
     verdict = cache_verdict(logical, phys)
+    extra = {"grade": grade} if grade is not None else {}
+    if item.get("longbench_id"):
+        extra["longbench"] = {k: item.get(k) for k in ("longbench_id", "domain", "sub_domain", "difficulty",
+                                                        "length_bucket")}
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "ok",
+        "suite": item.get("suite", "needle"),
+        **extra,
         "sample_id": sid,
         "task": item["task"],
         "sample_idx": int(item["sample_idx"]),
@@ -781,7 +947,36 @@ def csv_row(rec: dict[str, Any]) -> dict[str, Any]:
         "mx_peak_over_base_gib": mem.get("mx_peak_over_base_gib"),
         "rss_peak_gib": mem.get("rss_peak_gib"),
         "decode_paths": "|".join(r.get("decode_paths", [])),
+        "suite": rec.get("suite", "needle"),
+        "sample_idx": rec.get("sample_idx"),
+        "grade_checks": _checks_text(rec.get("grade")),
     }
+
+
+def _checks_text(grade: Optional[dict[str, Any]]) -> str:
+    if not grade:
+        return ""
+    return "|".join(f"{k}={int(bool(v))}" for k, v in (grade.get("checks") or {}).items())
+
+
+def summarize_by_check(records: Sequence[dict[str, Any]], stock: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Pass rate per (arm, task, check) over graded results: the grade per check type."""
+    acc: dict[tuple[str, str, str], list[float]] = {}
+    rows_in = [(str(r["refresh_interval"]), r) for r in records if r.get("status") == "ok"]
+    rows_in += [("stock_full_kv", r) for r in stock if r.get("status") == "ok"]
+    for arm, r in rows_in:
+        g = r.get("grade") or {}
+        if not g:
+            continue
+        task = str(r.get("task"))
+        # "~score_mean" sorts after the named checks: mean item score (0..1) for this arm and task
+        acc.setdefault((arm, task, "~score_mean"), []).append(float(r.get("score") or 0.0))
+        for name, ok in (g.get("checks") or {}).items():
+            acc.setdefault((arm, task, str(name)), []).append(1.0 if ok else 0.0)
+    order = {a: i for i, a in enumerate(sorted({a for a, _, _ in acc if a != "stock_full_kv"}, key=int))}
+    order["stock_full_kv"] = len(order)
+    return [{"arm": arm, "task": task, "check": check.lstrip("~"), "n": len(v), "pass_rate": float(np.mean(v))}
+            for (arm, task, check), v in sorted(acc.items(), key=lambda kv: (order[kv[0][0]], kv[0][1], kv[0][2]))]
 
 
 def _mean(xs: Sequence[Optional[float]]) -> Optional[float]:
@@ -789,7 +984,19 @@ def _mean(xs: Sequence[Optional[float]]) -> Optional[float]:
     return float(np.mean(vals)) if vals else None
 
 
-def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+def score_key(suite: str) -> str:
+    """Name of the per-arm score column: needle recall, longgen grade (0..1), longbench accuracy."""
+    return {"needle": "recall_mean", "longgen": "score_mean", "longbench": "accuracy"}.get(suite, "recall_mean")
+
+
+def _task_scores(sub: Sequence[dict[str, Any]], suite: str) -> dict[str, Optional[float]]:
+    if suite != "longgen":
+        return {}
+    return {f"score_{t}": _mean([r["score"] for r in sub if r.get("task") == t])
+            for t in sorted({str(r.get("task")) for r in sub})}
+
+
+def summarize_by_ri(records: Sequence[dict[str, Any]], suite: str = "needle") -> list[dict[str, Any]]:
     rows = []
     for ri in sorted({int(r["refresh_interval"]) for r in records if r.get("status") == "ok"}):
         sub = [r for r in records if r.get("status") == "ok" and int(r["refresh_interval"]) == ri]
@@ -797,7 +1004,8 @@ def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "refresh_interval": ri,
                 "n_samples": len(sub),
-                "recall_mean": _mean([r["score"] for r in sub]),
+                score_key(suite): _mean([r["score"] for r in sub]),
+                **_task_scores(sub, suite),
                 "decode_tps_mean": _mean([r["decode_tps"] for r in sub]),
                 "decode_tps_median_mean": _mean([r.get("decode_tps_median") for r in sub]),
                 "prefill_s_mean": _mean([r["prefill_s"] for r in sub]),
@@ -833,14 +1041,16 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     records.sort(key=lambda r: (str(r.get("sample_id")), int(r.get("refresh_interval", 0))))
     stock = [r for r in (read_json(p) for p in sorted((out / "results" / "stock_full_kv").glob("*.json")))
              if isinstance(r, dict)]
-    by_ri = summarize_by_ri(records)
+    suite = str((manifest.get("config") or {}).get("suite") or "needle")
+    by_ri = summarize_by_ri(records, suite)
     stock_ok = [r for r in stock if r.get("status") == "ok"]
     if stock_ok:
         row = {k: None for k in (by_ri[0].keys() if by_ri else ("refresh_interval",))}
         row.update({
             "refresh_interval": "stock_full_kv",
             "n_samples": len(stock_ok),
-            "recall_mean": _mean([r["score"] for r in stock_ok]),
+            score_key(suite): _mean([r["score"] for r in stock_ok]),
+            **_task_scores(stock_ok, suite),
             "decode_tps_mean": _mean([r["decode_tps"] for r in stock_ok]),
             "prefill_s_mean": _mean([r["prefill_s"] for r in stock_ok]),
             "mx_peak_gib_max": max((r["memory"]["mx_peak_gib"] or 0.0) for r in stock_ok),
@@ -849,8 +1059,11 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
             "cache_verdicts": [],
         })
         by_ri.append(row)
+    by_check = summarize_by_check(records, stock)
     report = {**manifest, "n_results": len(records), "summary_by_ri": by_ri, "results": records,
               "stock_full_kv": stock}
+    if by_check:
+        report["summary_by_check"] = by_check
     atomic_write_json(out / "results.json", report)
     stock_rows = [{"refresh_interval": "stock_full_kv", "sample_id": r.get("sample_id"), "task": r.get("task"),
                    "status": r.get("status"), "prompt_tokens": r.get("prompt_tokens"), "score": r.get("score"),
@@ -859,12 +1072,17 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
                    "mx_peak_gib": (r.get("memory") or {}).get("mx_peak_gib"),
                    "mx_base_gib": (r.get("memory") or {}).get("mx_base_gib"),
                    "mx_peak_over_base_gib": (r.get("memory") or {}).get("mx_peak_over_base_gib"),
-                   "rss_peak_gib": (r.get("memory") or {}).get("rss_peak_gib")} for r in stock]
-    for name, rows, cols in (
+                   "rss_peak_gib": (r.get("memory") or {}).get("rss_peak_gib"),
+                   "suite": r.get("suite", suite), "sample_idx": r.get("sample_idx"),
+                   "grade_checks": _checks_text(r.get("grade"))} for r in stock]
+    tables: list[tuple[str, list[dict[str, Any]], Sequence[str]]] = [
         ("summary.csv", [csv_row(r) for r in records] + stock_rows, CSV_COLUMNS),
         ("summary_by_ri.csv", [{k: (";".join(v) if isinstance(v, list) else v) for k, v in row.items()} for row in by_ri],
-         tuple(by_ri[0].keys()) if by_ri else ("refresh_interval",)),
-    ):
+         tuple(dict.fromkeys(k for row in by_ri for k in row)) if by_ri else ("refresh_interval",)),
+    ]
+    if by_check:
+        tables.append(("summary_by_check.csv", by_check, ("arm", "task", "check", "n", "pass_rate")))
+    for name, rows, cols in tables:
         tmp = out / f".{name}.tmp"
         with open(tmp, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(cols), restval="")
@@ -931,11 +1149,12 @@ def _run_reference(
     if rec1 is None:
         dec1 = backend.decode(sid, 1, first_token=pre["first_token"], max_new_tokens=max_new,
                               capture_logits=False, record=True, capture_traces=False)
-        sc = bench58().score_ruler_prediction(dec1.text, item["gold"])
+        sc, grade = grade_item(cfg, item, dec1.text, dec1.tokens)
         rec1 = build_result(sid=sid, item=item, ri=1, pre=pre, dec=dec1, score=sc,
                             kl={"positions": max(0, len(dec1.tokens) - 1), "kl_mean": 0.0, "kl_median": 0.0,
                                 "kl_max": 0.0, "top1_agree": 1.0},
-                            kl_note="reference run (KL 0 by definition)", prefill_reused=prefill_reused())
+                            kl_note="reference run (KL 0 by definition)", prefill_reused=prefill_reused(),
+                            grade=grade)
         rec1["trace"] = {"status": "pending"}
         atomic_write_json(rp1, rec1)
         _log_result(log, rec1)
@@ -989,21 +1208,32 @@ def run_sweep(
 ) -> dict[str, Any]:
     t_start = clock()
     out.mkdir(parents=True, exist_ok=True)
+    prev = read_json(out / "manifest.json")
+    if isinstance(prev, dict):
+        prev_suite = (prev.get("config") or {}).get("suite") or "needle"
+        if prev_suite != cfg.suite:
+            raise SystemExit(f"{out} holds results of suite {prev_suite!r}; give suite {cfg.suite!r} its own --out "
+                             f"directory (each suite resumes from its own directory).")
     ris = ordered_ris(cfg.ris)
-    samples = plan_samples(cfg)
+    samples = backend.plan(cfg, out, log)
     manifest = {
         "benchmark": "hkv_prefetch_baseline",
         "schema_version": SCHEMA_VERSION,
+        "suite": cfg.suite,
         "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in dataclasses.asdict(cfg).items()},
         "backend": backend.describe(),
     }
     atomic_write_json(out / "manifest.json", manifest)
 
     todo = [(t, i) for t, i in samples if not sample_complete(out, cfg, sample_id(t, i, cfg.target_tokens))]
-    est = estimate_runtime_s(cfg, todo)
-    log(f"Plan: {len(samples)} samples x RI {ris} ({cfg.mode}, model {cfg.model}, ~{cfg.target_tokens} tokens); "
+    planned_tokens = backend.planned_tokens()
+    est = estimate_runtime_s(cfg, todo, planned_tokens)
+    log(f"Plan [{cfg.suite}]: {len(samples)} samples x RI {ris} + {'stock_full_kv' if cfg.stock_arm else 'no stock arm'} "
+        f"({cfg.mode}, model {cfg.model}, ~{cfg.target_tokens} tokens, answers up to "
+        f"{task_max_new_tokens(samples[0][0], cfg) if samples else 0} tokens); "
         f"{len(samples) - len(todo)} samples already finished, {len(todo)} to run.")
-    log(f"Expected runtime: about {est / 60:.0f} min (pessimistic model: prefill {cfg.est_prefill_tps:.0f} tok/s, "
+    log(f"Expected runtime ({cfg.suite}): about {est / 60:.0f} min (ETA {time.strftime('%H:%M', time.localtime(time.time() + est))}; "
+        f"pessimistic model: prefill {cfg.est_prefill_tps:.0f} tok/s, "
         f"decode tok/s by RI {dict(cfg.est_decode_tps)}); refined after each sample.")
     if cfg.time_budget_min:
         log(f"Time budget: {cfg.time_budget_min:.0f} min. If reached, the run stops cleanly; rerun the same command to continue.")
@@ -1014,7 +1244,8 @@ def run_sweep(
         sid = sample_id(task, idx, cfg.target_tokens)
         elapsed = clock() - t_start
         if cfg.time_budget_min and n_done > 0:
-            per_sample = float(np.mean(sample_times)) if sample_times else estimate_sample_s(cfg, task)
+            per_sample = (float(np.mean(sample_times)) if sample_times
+                          else estimate_sample_s(cfg, task, planned_tokens.get((task, idx))))
             if elapsed + per_sample > cfg.time_budget_min * 60.0:
                 log(f"Stopping before {sid}: elapsed {elapsed / 60:.1f} min + ~{per_sample / 60:.1f} min/sample "
                     f"would pass the {cfg.time_budget_min:.0f} min budget. Rerun the same command to continue.")
@@ -1070,9 +1301,9 @@ def run_sweep(
                     note = f"teacher-forced on the RI=1 token stream ({kl['positions']} positions)"
                 elif 1 in ris:
                     note = "RI=1 reference unavailable (see RI=1 error); no KL"
-                sc = bench58().score_ruler_prediction(dec.text, item["gold"])
+                sc, grade = grade_item(cfg, item, dec.text, dec.tokens)
                 rec = build_result(sid=sid, item=item, ri=ri, pre=pre, dec=dec, score=sc, kl=kl, kl_note=note,
-                                   prefill_reused=reused)
+                                   prefill_reused=reused, grade=grade)
                 atomic_write_json(rp, rec)
                 _log_result(log, rec)
             except Exception as exc:
@@ -1085,9 +1316,10 @@ def run_sweep(
             try:
                 log(f"[{sid}] stock_full_kv (plain MLX cache) ...")
                 st = backend.stock(sid, item, max_new_tokens=max_new)
-                sc = bench58().score_ruler_prediction(st["prediction"], item["gold"])
-                srec = {"schema_version": SCHEMA_VERSION, "status": "ok", "arm": "stock_full_kv", "sample_id": sid,
-                        "task": task, "sample_idx": idx, "gold": list(item["gold"]), "score": float(sc), **st}
+                sc, grade = grade_item(cfg, item, st["prediction"], st.get("tokens"))
+                srec = {"schema_version": SCHEMA_VERSION, "status": "ok", "arm": "stock_full_kv", "suite": cfg.suite,
+                        "sample_id": sid, "task": task, "sample_idx": idx, "gold": list(item["gold"]),
+                        "score": float(sc), **({"grade": grade} if grade is not None else {}), **st}
                 atomic_write_json(stock_path(out, sid), srec)
                 log(f"[{sid}] stock_full_kv: score={sc:.2f} prefill={st['prefill_s']:.1f}s "
                     f"tok/s={st['decode_tps']:.2f} pred={st['prediction'][:60]!r}")
@@ -1115,10 +1347,11 @@ def run_sweep(
     if n_warn:
         log(f"WARNING: {n_warn} run(s) read over {CACHE_WARN_BYTES // 2**20} MiB without an `ssd` cache verdict; "
             f"their refresh wait may be file-cache time, not SSD time (see cache_warning in summary.csv).")
+    skey = score_key(cfg.suite)
     for row in report["summary_by_ri"]:
-        log("  RI={refresh_interval:>3} n={n_samples} recall={r} tok/s={t} wait/step={w} KL={k} top1={a} verdict={v}".format(
-            refresh_interval=row["refresh_interval"], n_samples=row["n_samples"],
-            r=_fmt(row["recall_mean"]), t=_fmt(row["decode_tps_mean"]), w=_fmt(row["refresh_wait_mean_per_step_s"]),
+        log("  RI={refresh_interval:>3} n={n_samples} {sk}={r} tok/s={t} wait/step={w} KL={k} top1={a} verdict={v}".format(
+            refresh_interval=row["refresh_interval"], n_samples=row["n_samples"], sk=skey.replace("_mean", ""),
+            r=_fmt(row.get(skey)), t=_fmt(row["decode_tps_mean"]), w=_fmt(row["refresh_wait_mean_per_step_s"]),
             k=_fmt(row["kl_mean"]), a=_fmt(row["top1_agree_mean"]), v=",".join(row["cache_verdicts"])))
     return report
 
@@ -1204,8 +1437,37 @@ class MLXBackend(Backend):
             pass
         return info
 
+    def use(self, cfg: SweepConfig, out: Path, log: Callable[[str], None]) -> None:
+        """Point the loaded model at another suite (smoke runs all suites with one model load).
+        Only the suite fields may differ; the HKV attach settings must match."""
+        for k in ("model", "hot_window", "l2_slots", "cold_quant", "value_residual"):
+            if getattr(cfg, k) != getattr(self.cfg, k):
+                raise ValueError(f"cannot switch suites with a different {k}")
+        self.cfg, self.out, self.log = cfg, out, log
+
     def build_item(self, task: str, idx: int) -> dict[str, Any]:
+        tm = tasks_mod()
+        if self.cfg.suite == "longgen":
+            return tm.build_longgen_item(self.tokenizer, task, idx, self.cfg.target_tokens,
+                                         task_max_new_tokens(task, self.cfg))
+        if self.cfg.suite == "longbench":
+            return self._lb_items[int(idx)]
         return bench58().build_ruler_item(task, target_tokens=self.cfg.target_tokens, sample_idx=idx, tokenizer=self.tokenizer)
+
+    def count_prompt_tokens(self, prompt: str) -> int:
+        formatted = bench58()._format_prompt_with_chat_template(self.tokenizer, prompt)
+        return len(self.tokenizer.encode(formatted, add_special_tokens=False))
+
+    def longbench_raw(self, cfg: SweepConfig, log: Callable[[str], None]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        return load_longbench(cfg, log)
+
+    def _prompt(self, item: dict[str, Any]) -> tuple[list[int], Optional[list[int]], Optional[str]]:
+        """(prompt ids, watched gold positions or None, chat-formatted text or None)."""
+        if item.get("prompt_ids") is not None:  # longgen: built token by token (script 54)
+            return [int(t) for t in item["prompt_ids"]], [int(p) for p in item.get("watch_positions") or []], None
+        formatted = bench58()._format_prompt_with_chat_template(self.tokenizer, item["prompt"])
+        ids = self.tokenizer.encode(formatted, add_special_tokens=False)
+        return ids, ([] if item.get("suite") == "longbench" else None), formatted
 
     def _sdir(self, sid: str) -> Path:
         return self.out / "sessions" / sid
@@ -1218,8 +1480,7 @@ class MLXBackend(Backend):
             return {**info, "reused": True}
         if sdir.exists():
             shutil.rmtree(sdir)
-        formatted = bench58()._format_prompt_with_chat_template(self.tokenizer, item["prompt"])
-        ids = self.tokenizer.encode(formatted, add_special_tokens=False)
+        ids, watch, formatted = self._prompt(item)
         caches = self.model.make_cache()
         try:
             mx.reset_peak_memory()
@@ -1244,7 +1505,9 @@ class MLXBackend(Backend):
             "prefill_s": prefill_s,
             "save_s": save_s,
             "first_token": first_token,
-            "needle_positions": needle_positions(formatted, item["gold"], enc),
+            # needle: lines holding a gold value; longgen: the planted anchors the task needs;
+            # longbench: none (gold is a choice letter)
+            "needle_positions": watch if watch is not None else needle_positions(formatted or "", item["gold"], enc),
             "mx_peak_gib": peak / 2**30,
             "rss_peak_gib": rss.peak / 2**30,
             "session_bytes": dir_bytes(sdir / "session"),
@@ -1338,8 +1601,7 @@ class MLXBackend(Backend):
             self.log("Loading an unattached model copy for stock_full_kv ...")
             self._stock_model, _ = load(self.cfg.model)
         model = self._stock_model
-        formatted = bench58()._format_prompt_with_chat_template(self.tokenizer, item["prompt"])
-        ids = self.tokenizer.encode(formatted, add_special_tokens=False)
+        ids, _, _ = self._prompt(item)
         from mlx_lm.models.cache import make_prompt_cache
 
         cache = make_prompt_cache(model)
@@ -1415,15 +1677,33 @@ class FakeBackend(Backend):
         self.prefills: list[str] = []
         self.decodes: list[tuple[str, int, bool]] = []
         self.released: list[str] = []
+        self.items_prepared: list[dict[str, Any]] = []
         self.n_layers = 4
         self.n_kv = 2
 
     def describe(self) -> dict[str, Any]:
         return {"name": "fake", "family": "gqa", "python": platform.python_version()}
 
+    def use(self, cfg: SweepConfig, out: Path, log: Callable[[str], None]) -> None:
+        self.cfg, self.out = cfg, out
+
     def build_item(self, task: str, idx: int) -> dict[str, Any]:
+        tm = tasks_mod()
+        if self.cfg.suite == "longgen":
+            return tm.build_longgen_item(WordTokenizer(), task, idx, self.cfg.target_tokens,
+                                         task_max_new_tokens(task, self.cfg))
+        if self.cfg.suite == "longbench":
+            return self._lb_items[int(idx)]
         return bench58().build_ruler_item(task, target_tokens=512, sample_idx=idx, tokenizer=None) | {
             "target_tokens": self.cfg.target_tokens}
+
+    def count_prompt_tokens(self, prompt: str) -> int:
+        return len(WordTokenizer().encode(prompt))
+
+    def longbench_raw(self, cfg: SweepConfig, log: Callable[[str], None]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        if cfg.longbench_data:
+            return tasks_mod().load_json_file(Path(cfg.longbench_data)), {"path": str(cfg.longbench_data), "fake": True}
+        return fake_longbench_raw(), {"path": None, "fake": True}
 
     def prepare(self, sid: str, item: dict[str, Any]) -> dict[str, Any]:
         marker = self.out / "sessions" / sid / "prefill.json"
@@ -1431,8 +1711,12 @@ class FakeBackend(Backend):
         if isinstance(info, dict):
             return {**info, "reused": True}
         self.prefills.append(sid)
-        info = {"prompt_tokens": self.cfg.target_tokens, "prefill_s": 1.5, "save_s": 0.1, "first_token": 7,
-                "needle_positions": [16, 17, 18, 40], "mx_peak_gib": 1.0, "rss_peak_gib": 2.0, "session_bytes": 1234}
+        self.items_prepared.append(item)
+        watch = ([] if item.get("suite") == "longbench" else
+                 list(item.get("watch_positions") or [16, 17, 18, 40]))
+        n_prompt = len(item["prompt_ids"]) if item.get("prompt_ids") is not None else self.cfg.target_tokens
+        info = {"prompt_tokens": n_prompt, "prefill_s": 1.5, "save_s": 0.1, "first_token": 7,
+                "needle_positions": watch, "mx_peak_gib": 1.0, "rss_peak_gib": 2.0, "session_bytes": 1234}
         atomic_write_json(marker, info)
         return {**info, "reused": False}
 
@@ -1506,13 +1790,82 @@ class FakeBackend(Backend):
         if (sid, "stock") in self.fail_on:
             raise RuntimeError(f"injected failure {sid} stock")
         self.decodes.append((sid, -1, False))
+        if item.get("suite") == "longgen":  # the stock arm "answers" with script 54's gold outputs
+            b54 = tasks_mod().bench54()
+            pred = {"code_gen": b54._GOLD_TASK1_OUTPUT, "multihop_correction": b54._GOLD_TASK2_OUTPUT,
+                    "cross_section_runbook": b54._GOLD_TASK3_OUTPUT}[item["task"]]
+        elif item.get("suite") == "longbench":
+            pred = f"The correct answer is ({item['gold'][0]})"
+        else:
+            pred = " ".join(item["gold"])
         return {"prompt_tokens": self.cfg.target_tokens, "prefill_s": 2.0, "gen_tokens": 3, "decode_steps": 2,
-                **decode_rates([0.05, 0.02]), "prediction": " ".join(item["gold"]), "tokens": [1, 2, 3],
+                **decode_rates([0.05, 0.02]), "prediction": pred, "tokens": [1, 2, 3],
                 "memory": memory_fields(3 * 2**30, 2**30, 4 * 2**30)}
 
     def release(self, sid: str) -> None:
         self.released.append(sid)
         shutil.rmtree(self.out / "sessions" / sid, ignore_errors=True)
+
+
+class WordTokenizer:
+    """Deterministic stand-in tokenizer (one id per word / symbol, crc32-based); no chat template."""
+
+    chat_template = None
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [1 + zlib.crc32(p.encode()) % 50000 for p in re.findall(r"\w+|[^\w\s]|\n", text)]
+
+
+def fake_longbench_raw() -> list[dict[str, Any]]:
+    """Small LongBench v2 lookalike for --dry-run: 3 domains, easy + hard, and two items that are too
+    long for the dry-run budget (the length filter must drop them)."""
+    raw = []
+    for d, dom in enumerate(("Single-Document QA", "Multi-Document QA", "Code Repository Understanding")):
+        for k, (diff, words) in enumerate((("easy", 600), ("hard", 900), ("hard", 50000))):
+            raw.append({"_id": f"fake{d}{k}", "domain": dom, "sub_domain": "fake", "difficulty": diff,
+                        "length": "short", "context": " ".join(f"w{(d * 7 + i) % 97}" for i in range(words)),
+                        "question": f"Which option is right for item {d}{k}?", "choice_A": "alpha",
+                        "choice_B": "bravo", "choice_C": "charlie", "choice_D": "delta", "answer": "ABCD"[(d + k) % 4]})
+    return raw
+
+
+def resolve_longbench_path(cfg: SweepConfig) -> Optional[Path]:
+    """--longbench-data, else <models dir>/longbench-v2/data.json next to --model, else under --models-dir."""
+    tm = tasks_mod()
+    if cfg.longbench_data:
+        return Path(cfg.longbench_data).expanduser()
+    cands = []
+    model_dir = Path(cfg.model).expanduser()
+    if model_dir.is_dir():
+        cands.append(model_dir.parent / "longbench-v2" / tm.LONGBENCH_FILE)
+    if cfg.models_dir:
+        cands.append(Path(cfg.models_dir).expanduser() / "longbench-v2" / tm.LONGBENCH_FILE)
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def load_longbench(cfg: SweepConfig, log: Callable[[str], None]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    tm = tasks_mod()
+    path = resolve_longbench_path(cfg)
+    if path is None:
+        from huggingface_hub import hf_hub_download
+
+        log(f"LongBench v2 data not found locally; downloading {tm.LONGBENCH_REPO}@{tm.LONGBENCH_REVISION[:12]} "
+            f"({tm.LONGBENCH_BYTES / 2**20:.0f} MiB) to the Hugging Face cache ...")
+        path = Path(hf_hub_download(repo_id=tm.LONGBENCH_REPO, filename=tm.LONGBENCH_FILE, repo_type="dataset",
+                                    revision=tm.LONGBENCH_REVISION))
+    if not path.is_file():
+        raise SystemExit(f"LongBench v2 data file not found: {path}")
+    sha = tm.file_sha256(path)
+    if sha != tm.LONGBENCH_SHA256:
+        log(f"WARNING: {path} has sha256 {sha}, expected {tm.LONGBENCH_SHA256} (revision {tm.LONGBENCH_REVISION}); "
+            f"results may not match other runs.")
+    log(f"LongBench v2 data: {path} (sha256 {'ok' if sha == tm.LONGBENCH_SHA256 else 'MISMATCH'})")
+    raw = tm.load_json_file(path)
+    return raw, {"path": str(path), "sha256": sha, "sha256_ok": sha == tm.LONGBENCH_SHA256,
+                 "repo": tm.LONGBENCH_REPO, "revision": tm.LONGBENCH_REVISION}
 
 
 # --------------------------------------------------------------------------------------
@@ -1532,43 +1885,84 @@ def fetch_models(models_dir: Path, which: str, log: Callable[[str], None]) -> in
         dest = models_dir / MODEL_DIRS[repo]
         log(f"Downloading {repo}@{rev[:12]} -> {dest}")
         snapshot_download(repo_id=repo, revision=rev, local_dir=str(dest))
+    if which in ("all", "data"):
+        from huggingface_hub import hf_hub_download
+
+        tm = tasks_mod()
+        dest = models_dir / "longbench-v2"
+        log(f"Downloading dataset {tm.LONGBENCH_REPO}@{tm.LONGBENCH_REVISION[:12]} ({tm.LONGBENCH_BYTES / 2**20:.0f} MiB) -> {dest}")
+        p = Path(hf_hub_download(repo_id=tm.LONGBENCH_REPO, filename=tm.LONGBENCH_FILE, repo_type="dataset",
+                                 revision=tm.LONGBENCH_REVISION, local_dir=str(dest)))
+        sha = tm.file_sha256(p)
+        if sha != tm.LONGBENCH_SHA256:
+            log(f"ERROR: {p} sha256 {sha} != expected {tm.LONGBENCH_SHA256}")
+            return 1
+        log(f"LongBench v2 data ready: {p} (sha256 ok)")
     log("Models ready.")
     return 0
 
 
+def dry_config(suite: str) -> SweepConfig:
+    cfg = smoke_config(parse_args(["--dry-run"]), suite)
+    cfg.mode = "dry-run"
+    cfg.ris = (1, 8, 16)
+    if suite == "longgen":
+        cfg.n_items = 2  # one code_gen + one multihop_correction item
+        cfg.tasks = tasks_mod().LONGGEN_DEFAULT_TASKS
+    elif suite == "longbench":
+        cfg.n_items = 4  # round-robin over the 3 fake domains
+    return cfg
+
+
+def _dry_suite(root: Path, suite: str) -> dict[str, Any]:
+    """One suite against FakeBackend, then a rerun that must skip everything."""
+    cfg = dry_config(suite)
+    log = Log(root / "bench.log")
+    b1 = FakeBackend(cfg, root)
+    rep = run_sweep(b1, cfg, root, log)
+    b2 = FakeBackend(cfg, root)
+    rep2 = run_sweep(b2, cfg, root, log)
+    n_plan = len(b1.plan(cfg, root, lambda m: None))
+    problems = [p for r in rep["results"] for p in validate_result(r)]
+    checks: dict[str, Any] = {
+        "results": rep["n_results"],
+        "expected_results": n_plan * len(cfg.ris),
+        "schema_problems": problems,
+        "rerun_skipped_everything": not b2.prefills and not b2.decodes,
+        "prefill_once_per_sample": len(b1.prefills) == n_plan,
+        "ri1_kl_zero": all(r["kl"]["kl_mean"] == 0.0 for r in rep["results"] if r["refresh_interval"] == 1),
+        "ri1_traces_ok": all((r.get("trace") or {}).get("status") == "ok"
+                             and (suite == "longbench" or r["gold_in_working_set"]["mean"] is not None)
+                             for r in rep["results"] if r["refresh_interval"] == 1),
+        "stock_results": sum(1 for r in rep["stock_full_kv"] if r.get("status") == "ok"),
+        "trace_files": sorted(str(p.relative_to(root)) for p in (root / "traces").rglob("*") if p.is_file()),
+        "outputs": sorted(p.name for p in root.iterdir() if p.is_file()),
+    }
+    ok = (n_plan > 0 and checks["results"] == checks["expected_results"] and not problems
+          and checks["rerun_skipped_everything"] and checks["prefill_once_per_sample"] and checks["ri1_kl_zero"]
+          and checks["ri1_traces_ok"] and checks["stock_results"] == n_plan and rep2["n_results"] == rep["n_results"])
+    if suite != "needle":
+        graded = all(isinstance(r.get("grade"), dict) and r["grade"].get("checks") for r in rep["results"])
+        stock_full = all(r.get("score") == 1.0 for r in rep["stock_full_kv"])  # fake stock = gold answers
+        checks.update({"graded": graded, "stock_gold_scores_1": stock_full,
+                       "summary_by_check": "summary_by_check.csv" in checks["outputs"]})
+        ok = ok and graded and stock_full and checks["summary_by_check"]
+    if suite == "longbench":
+        sel = read_json(root / "longbench_selection.json") or {}
+        toks = [s["prompt_tokens"] for s in sel.get("items", [])]
+        checks["longbench_fit"] = bool(toks) and max(toks) <= cfg.target_tokens
+        ok = ok and checks["longbench_fit"]
+    return {"ok": bool(ok), **checks}
+
+
 def run_dry(out: Optional[Path]) -> dict[str, Any]:
-    """Full pipeline against FakeBackend, then a rerun that must skip everything."""
+    """Every suite through the full pipeline on the fake backend (one subdirectory per suite)."""
     tmp_ctx = tempfile.TemporaryDirectory(prefix="hkv_prefetch_dry_") if out is None else None
     root = Path(tmp_ctx.name) if tmp_ctx is not None else out
     assert root is not None
     try:
-        ns = parse_args(["--dry-run"])
-        cfg = smoke_config(ns)
-        cfg.mode = "dry-run"
-        cfg.ris = (1, 8, 16)
-        log = Log(root / "bench.log")
-        b1 = FakeBackend(cfg, root)
-        rep = run_sweep(b1, cfg, root, log)
-        b2 = FakeBackend(cfg, root)
-        rep2 = run_sweep(b2, cfg, root, log)
-        problems = [p for r in rep["results"] for p in validate_result(r)]
-        checks = {
-            "results": rep["n_results"],
-            "expected_results": len(plan_samples(cfg)) * len(cfg.ris),
-            "schema_problems": problems,
-            "rerun_skipped_everything": not b2.prefills and not b2.decodes,
-            "prefill_once_per_sample": len(b1.prefills) == len(plan_samples(cfg)),
-            "ri1_kl_zero": all(r["kl"]["kl_mean"] == 0.0 for r in rep["results"] if r["refresh_interval"] == 1),
-            "ri1_traces_ok": all((r.get("trace") or {}).get("status") == "ok" and r["gold_in_working_set"]["mean"] is not None
-                                 for r in rep["results"] if r["refresh_interval"] == 1),
-            "stock_results": sum(1 for r in rep["stock_full_kv"] if r.get("status") == "ok"),
-            "trace_files": sorted(str(p.relative_to(root)) for p in (root / "traces").rglob("*") if p.is_file()),
-            "outputs": sorted(p.name for p in root.iterdir() if p.is_file()),
-        }
-        ok = (checks["results"] == checks["expected_results"] and not problems and checks["rerun_skipped_everything"]
-              and checks["prefill_once_per_sample"] and checks["ri1_kl_zero"] and checks["ri1_traces_ok"]
-              and checks["stock_results"] == len(plan_samples(cfg)) and rep2["n_results"] == rep["n_results"])
-        return {"dry_run_ok": bool(ok), **checks}
+        suites = {s: _dry_suite(root / s, s) for s in SUITES}
+        return {"dry_run_ok": all(v["ok"] for v in suites.values()), "suites": suites}
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
@@ -1577,9 +1971,23 @@ def run_dry(out: Optional[Path]) -> dict[str, Any]:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="HorizonKV prefetch baseline: MLX decode sweep over refresh_interval.")
     mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--smoke", action="store_true", help="Tiny model, ~4K tokens, RI 1 and 8 (setup check).")
-    mode.add_argument("--dry-run", action="store_true", help="No MLX: run the pipeline on a fake backend and self-check.")
-    mode.add_argument("--fetch-models", choices=("smoke", "full", "all"), help="Download pinned model snapshots and exit.")
+    mode.add_argument("--smoke", action="store_true",
+                      help="Tiny model, short prompts, RI 1 and 8 (setup check); all three suites unless --suite.")
+    mode.add_argument("--dry-run", action="store_true", help="No MLX: run every suite on a fake backend and self-check.")
+    mode.add_argument("--fetch-models", choices=("smoke", "full", "all", "data"),
+                      help="Download pinned model snapshots (all/data: also the pinned LongBench v2 data.json) and exit.")
+    ap.add_argument("--suite", choices=SUITES, default=None,
+                    help="needle (RULER NIAH, the default for a full run), longgen (~512-token graded answers over a "
+                         "~128K document) or longbench (LongBench v2 items that fit the window). Each suite needs its "
+                         "own --out. Default with --smoke: all three, one subdirectory each.")
+    ap.add_argument("--longgen-items", type=int, default=None, help="longgen prompts (default 4: 2 tasks x sample 0,1; smoke 1).")
+    ap.add_argument("--longgen-tasks", nargs="+", default=None, choices=("code_gen", "multihop_correction", "cross_section_runbook"),
+                    help="longgen tasks (default code_gen multihop_correction; smoke multihop_correction).")
+    ap.add_argument("--longbench-items", type=int, default=None, help="LongBench v2 items (default 8; smoke 1).")
+    ap.add_argument("--longbench-min-tokens", type=int, default=None,
+                    help="Shortest LongBench v2 prompt to use (default 64000; smoke 0). The longest is --target-tokens.")
+    ap.add_argument("--longbench-data", type=str, default=None,
+                    help="Path to LongBench v2 data.json (default: <models dir>/longbench-v2/data.json from --fetch-models).")
     ap.add_argument("--out", type=str, default=None, help="Output directory (results, CSV, log, traces).")
     ap.add_argument("--models-dir", type=str, default="models", help="Where --fetch-models puts the snapshots.")
     ap.add_argument("--model", type=str, default=None, help="Model path or HF id (default: pinned Llama-3.1-8B / Qwen2.5-0.5B).")
@@ -1608,20 +2016,60 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if rep["dry_run_ok"] else 1
     if args.fetch_models:
         return fetch_models(Path(args.models_dir), args.fetch_models, Log(None))
-    cfg = smoke_config(args) if args.smoke else full_config(args)
-    out = Path(args.out or f"bench_out/prefetch_{cfg.mode}")
-    log = Log(out / "bench.log")
-    log(f"hamon_prefetch_bench start: argv={list(argv) if argv is not None else sys.argv[1:]}")
+    return run_suites(args, argv, lambda cfg, out, log: MLXBackend(cfg, out, log))
+
+
+def default_out(mode: str, suites: Sequence[str]) -> Path:
+    if len(suites) == 1 and suites[0] != "needle":
+        return Path(f"bench_out/prefetch_{mode}_{suites[0]}")
+    return Path(f"bench_out/prefetch_{mode}")
+
+
+def report_exit_code(report: dict[str, Any]) -> int:
+    """0 all done; 2 some runs failed; 3 stopped at the time budget (rerun to continue)."""
+    if report.get("stopped_for_time_budget"):
+        return 3
+    return 2 if any(r.get("status") != "ok" for r in report["results"]) else 0
+
+
+def run_suites(args: argparse.Namespace, argv: Optional[Sequence[str]],
+               make_backend: Callable[[SweepConfig, Path, Callable[[str], None]], Backend]) -> int:
+    """Run the selected suites one after another with one model load. Each suite writes to its
+    own directory, so a failed suite never touches the results of another."""
+    suites = suites_to_run(args)
+    mode = "smoke" if args.smoke else "full"
+    root = Path(args.out).expanduser() if args.out else default_out(mode, suites)
     try:
         git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), text=True).strip()
     except Exception:
         git_sha = "unknown"
-    log(f"git {git_sha}")
-    backend = MLXBackend(cfg, out, log)
-    report = run_sweep(backend, cfg, out, log)
-    shutil.rmtree(out / "work", ignore_errors=True)
-    errors = sum(1 for r in report["results"] if r.get("status") != "ok")
-    return 0 if errors == 0 and not report.get("stopped_for_time_budget") else (3 if report.get("stopped_for_time_budget") else 2)
+    backend: Optional[Backend] = None
+    codes: dict[str, int] = {}
+    outs: list[Path] = []
+    for suite in suites:
+        cfg = smoke_config(args, suite) if args.smoke else full_config(args, suite)
+        out = suite_out(root, suite, len(suites))
+        outs.append(out)
+        log = Log(out / "bench.log")
+        log(f"hamon_prefetch_bench start [{suite}]: argv={list(argv) if argv is not None else sys.argv[1:]}")
+        log(f"git {git_sha}")
+        try:
+            if backend is None:
+                backend = make_backend(cfg, out, log)
+            else:
+                backend.use(cfg, out, log)  # type: ignore[attr-defined]
+            codes[suite] = report_exit_code(run_sweep(backend, cfg, out, log))
+        except (Exception, SystemExit) as exc:
+            if backend is None:
+                raise
+            log(f"[{suite}] suite FAILED: {exc!r}\n{traceback.format_exc()}")
+            codes[suite] = 2
+    for out in outs:
+        shutil.rmtree(out / "work", ignore_errors=True)
+    if len(suites) > 1:
+        Log(None)(f"Suites finished: {codes} (0 = done, 2 = failed runs, 3 = time budget; see each <out>/<suite>/bench.log)")
+    vals = set(codes.values())
+    return 3 if 3 in vals else (2 if 2 in vals else 0)
 
 
 if __name__ == "__main__":

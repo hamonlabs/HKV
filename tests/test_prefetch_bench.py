@@ -359,8 +359,8 @@ def test_dry_run_main(tmp_path, capsys):
     assert bench.main(["--dry-run", "--out", str(tmp_path / "dry")]) == 0
     printed = capsys.readouterr().out
     assert '"dry_run_ok": true' in printed
-    rep = json.loads((tmp_path / "dry" / "results.json").read_text())
-    assert rep["config"]["mode"] == "dry-run"
+    rep = json.loads((tmp_path / "dry" / "needle" / "results.json").read_text())  # one subdirectory per suite
+    assert rep["config"]["mode"] == "dry-run" and rep["config"]["suite"] == "needle"
     r1 = rep["results"][0]
     assert r1["refresh"]["refresh_read_total_s"] > 0 and r1["memory"]["mx_peak_over_base_gib"] == pytest.approx(0.5)
 
