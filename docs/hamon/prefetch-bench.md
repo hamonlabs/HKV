@@ -1,5 +1,56 @@
 # Prefetch baseline benchmark (Phase 1)
 
+## One command on the Mac (start here)
+
+`scripts/hamon_mac_run_all.sh` runs everything below plus the stage 1 drift arms
+([drift-refresh.md](drift-refresh.md)) in one go: unattended, no questions, safe to rerun.
+On a fresh Mac (or an existing `~/hamon-bench`), paste this one line, with `<stage1-sha>`
+replaced by the commit you were given:
+
+```bash
+mkdir -p ~/hamon-bench && cd ~/hamon-bench && { [ -d HKV/.git ] || git clone https://github.com/hamonlabs/HKV.git; } && cd HKV && git fetch origin && git checkout --detach <stage1-sha> && bash scripts/hamon_mac_run_all.sh --stage1-sha <stage1-sha>
+```
+
+What it does, in order (it prints the plan with a time per step and the expected finish time
+at the start, and logs everything to `~/hamon-bench/run_all.log`):
+
+1. Setup: clones or fetches `~/hamon-bench/HKV`, makes two detached worktrees
+   (`~/hamon-bench/wt/baseline-<sha>` at the Phase 1 commit `fa8e2cf`, and
+   `~/hamon-bench/wt/stage1-<sha>`), one venv each (Python from
+   `scripts/hamon_pick_python.sh`, `pip install -e . -c constraints-apple-silicon.txt`,
+   `psutil==7.2.2`), and downloads the models + LongBench v2 data into
+   `~/hamon-bench/models` only if they are missing.
+2. Baseline: smoke test (if it fails, the script stops and says why), hook overhead check,
+   then the needle, longgen and longbench suites.
+3. Stage 1: smoke test with a drift arm, the overhead-control smoke (`--tau 1e9`), tau per
+   layer from the baseline needle traces, then arms A (fixed RI 1/8/16/32), B (drift cap 32)
+   and C (drift cap 128) on needle, longgen and longbench. No `stock_full_kv` here: the
+   baseline has the full-KV reference on the same items. If the stage 1 smoke fails, stage 1
+   stops and the baseline results are still packed.
+4. One tarball: `~/hamon-bench/hkv-results-<YYYY-MM-DD>.tar.gz` with every output folder
+   and the logs (no models, no saved sessions). It prints the path and size at the end, with a
+   pass/fail line and the time per step.
+
+The whole run is wrapped in `caffeinate -dims`, so the Mac stays awake. **Expected time:
+about 8 h 40 min; pessimistic about 13 h** (every suite using its full time budget). A
+suite that stops at its budget or with failed runs is rerun once automatically, which can
+add up to that suite's budget again. Disk: about 40 GB free.
+
+**If it stops or a step says FAIL:** run the same line again. Finished steps are skipped
+(done-markers in `~/hamon-bench/state/`), and an unfinished suite resumes where it stopped.
+If `stock_full_kv` runs out of memory twice in a baseline suite, the script reruns that
+suite with `--no-stock` by itself and says so in the summary. If the baseline smoke test
+fails, look at the lines printed above the summary (also in `~/hamon-bench/logs/`). The
+script never touches `~/Workspace/Projects/HKV`: it refuses to run if any of its paths is
+inside that folder.
+
+`--baseline-sha <sha>` changes the baseline commit; `--dry-run` runs the whole flow on any
+machine without MLX (the bench scripts' own dry-runs), as the tests do.
+
+The sections below describe the individual commands the script runs.
+
+## What the benchmark is
+
 Measures HorizonKV's MLX decode path at several cold-tier `refresh_interval` values
 (default 1, 8, 16, 32) on 128K-class prompts, plus a plain MLX full-KV reference arm
 (`stock_full_kv`). Script: `scripts/hamon_prefetch_bench.py`.
@@ -340,6 +391,8 @@ deletes them as samples complete.
 - `--keep-sessions` keeps the saved prefill sessions (several GB each)
 - `--time-budget-min N` sets the suite's hard stop (defaults 175 / 90 / 60)
 - `--dry-run` runs every suite on a fake backend without MLX (CI / Linux)
+- `--drift-caps 32 128`, `--tau`, `--tau-file`: drift-adaptive refresh arms, see
+  [drift-refresh.md](drift-refresh.md)
 
 ## Notes and limits
 

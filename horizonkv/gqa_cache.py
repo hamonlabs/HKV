@@ -470,6 +470,11 @@ class HorizonGQACache:
         nst.K_hh_g = list(st.K_hh_g)
         nst._l2_dirty = True
         nst._clear_l4_cache()
+        # copy.copy shared the refresh policy object; a DriftPolicy holds per-cache state
+        # (reference query, pending drift), so each clone gets its own fresh policy.
+        pol = getattr(st, "refresh_policy", None)
+        if pol is not None and hasattr(pol, "clone"):
+            nst.refresh_policy = pol.clone()
         nst._rng = copy.deepcopy(st._rng)
         clone.layer_state = nst
         return clone

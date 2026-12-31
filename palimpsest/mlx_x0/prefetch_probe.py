@@ -21,8 +21,9 @@ a marked decode step records:
     positions are watched (the untimed trace pass), never in timed runs;
   - optionally the mean pre-RoPE query per KV group (`q_raw` as passed to
     `forward_chunk`, averaged over the query heads that share the group);
-  - the refresh cause (`interval`, `hot_window`, `new_chunk`, `empty`, or
-    `every_step` on the generic path that queries the cold tier every step);
+  - the refresh cause (`interval`, `hot_window`, `new_chunk`, `empty`, `drift` / `cap`
+    under the drift policy, or `every_step` on the generic path that queries the cold
+    tier every step);
   - optionally, for a diagnostic list of watched token positions (e.g. a needle),
     the share held in sinks / hot ring / L1-med / L2 / selected cold blocks.
     Watched positions are only read here; they never reach the selection logic.
@@ -210,10 +211,12 @@ class RefreshRecorder:
         # Cause: the working set aged out ("interval"), or it was empty because the engine
         # cleared it ("hot_window" promotion overlap, "new_chunk" multi-token chunk) or never
         # had one ("empty", e.g. right after a session load). The generic path queries every step.
+        # With a working set present, the refresh policy decided: `interval` (FixedPolicy),
+        # or `drift` / `cap` (DriftPolicy, see refresh_policy.py).
         if path == "generic":
             cause = "every_step"
         elif getattr(state, "_l4_cache", None) is not None:
-            cause = "interval"
+            cause = getattr(getattr(state, "refresh_policy", None), "last_cause", None) or "interval"
         else:
             cause = getattr(state, "_l4_clear_cause", None) or "empty"
         try:
@@ -334,6 +337,8 @@ class RefreshRecorder:
             "decode_paths": paths,
             "refreshes_per_layer": self.refreshes_per_layer(),
             "refresh_causes": self.refresh_causes(),
+            # one [step, layer, cause] per refresh event, in event order
+            "refresh_event_log": [[int(e["step"]), int(e["layer"]), str(e["cause"])] for e in self.events],
         }
 
     def refreshes_per_layer(self) -> dict[str, dict[str, int]]:

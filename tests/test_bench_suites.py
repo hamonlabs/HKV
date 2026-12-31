@@ -43,6 +43,7 @@ def _rows(path: Path) -> list[dict]:
 def _cfg(suite: str, **kw):
     cfg = bench.dry_config(suite)
     cfg.ris = (1, 8)
+    cfg.drift_caps = ()  # dry_config adds a drift arm; these tests check the Phase 1 arms
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg
