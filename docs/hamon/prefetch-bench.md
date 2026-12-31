@@ -1,8 +1,24 @@
 # Prefetch baseline benchmark (Phase 1)
 
 Measures HorizonKV's MLX decode path at several cold-tier `refresh_interval` values
-(default 1, 8, 16, 32) on 128K-class RULER needle-in-a-haystack prompts, plus a plain
-MLX full-KV recall reference. Script: `scripts/hamon_prefetch_bench.py`.
+(default 1, 8, 16, 32) on 128K-class prompts, plus a plain MLX full-KV reference arm
+(`stock_full_kv`). Script: `scripts/hamon_prefetch_bench.py`.
+
+Three suites, picked with `--suite` (each one is its own command, writes to its own
+`--out` directory, has its own time budget and resumes on its own):
+
+- `needle` (default): RULER needle-in-a-haystack, short answers, recall.
+- `longgen`: ~512-token free-running answers that must pull facts from several depths
+  of a ~128K document, graded per check (see "Long-generation suite"). This is the
+  suite aimed at the gap between refresh intervals: a long answer keeps querying the
+  cold tier while it is written.
+- `longbench`: LongBench v2 items whose prompt fits the 128K window, accuracy per arm.
+  LongBench v2 answers are a single letter (A-D), so a run shows little of the
+  refresh-interval gap; it is a sanity check on real long documents, not the main signal.
+
+Time on an M5 Pro class Mac (pessimistic estimates the script prints at start): needle
+about 115 min (budget 175), longgen about 75 min (budget 90), longbench about 45 min
+(budget 60). The two new suites add about 2 h.
 
 Everything below runs non-interactively from a fresh clone on Apple Silicon. The
 instrumentation it uses (`palimpsest/mlx_x0/prefetch_probe.py`) is off unless the
@@ -67,10 +83,57 @@ At RI=1 an extra, untimed teacher-forced pass on the same token stream writes
 `results/stock_full_kv/` holds the plain MLX KV cache run (no offload) on the same
 prompts: recall, prefill time, decode tokens/s, peak memory.
 
+Every suite writes the same per-run fields (decode tok/s without step 0, refresh wait
+and read time, refresh counts and causes, KL/top-1 vs RI=1, `mx_peak_over_base_gib`,
+`cache_verdict`, traces at RI=1). `summary.csv` also has `suite`, `sample_idx` and
+`grade_checks`. Tau for drift-adaptive refresh is tuned on odd `sample_idx` and reported
+on even `sample_idx`; every suite's default plan has both.
+
+### Long-generation suite (`--suite longgen`)
+
+The document, the task prompts and the graders come from
+`scripts/54_eval_qwen4_long_gen_io.py`; the builders live in `scripts/hamon_bench_tasks.py`.
+A technical document (source files) of exactly `--target-tokens` tokens (default 129024)
+has seven planted blocks at 10%-81% depth. Tasks (default: the first two):
+
+- `code_gen`: write three functions from specifications at 12%, 48% and 81%; graded by
+  running script 54's six unit tests on the extracted code in a subprocess (5 s limit).
+  Checks: `t1_parse_happy` ... `t6_reconcile_empty_and_void_only`.
+- `multihop_correction`: policy v1 at 18%, a derived rule at 44%, a superseding erratum
+  at 76%. Checks: `active_retry_19`, `active_region_ap_northeast_1`, `unchanged_ttl_900`
+  (active vs superseded values), `correction_explained`, `no_stale_as_active`,
+  `multihop_backoff_cap_76` (multi-hop arithmetic). `no_stale_as_active` passes for any
+  answer that states no stale value, so read it together with the active-value checks.
+- `cross_section_runbook` (opt-in): a JSON block with facts from all seven blocks.
+
+Answers are up to 512 tokens (`--max-new-tokens`). Sample 0 is exactly script 54's
+document; every other sample rotates the filler files and moves all blocks by the same
+small depth shift (at most 6%), so odd and even samples are different documents with
+the same facts. Default plan: 4 prompts (both tasks x sample 0 and 1). Per result:
+`score` (share of checks passed), `grade.checks` (each check), `grade.detail`,
+`grade.health` (4-/8-gram repetition). Per arm: `summary_by_ri.csv` has `score_mean`
+plus one `score_<task>` column; `summary_by_check.csv` has the pass rate of every check
+per (arm, task), plus `score_mean`. The RI=1 trace `ri001_gold_in_ws.npz` watches the
+planted blocks the task needs.
+
+### LongBench v2 suite (`--suite longbench`)
+
+Uses script 58's LongBench v2 prompt template and answer extractor and its selection
+(per domain, easy and hard interleaved, shortest first), with three changes: the
+dataset is pinned (`zai-org/LongBench-v2`, formerly `THUDM/LongBench-v2`, revision
+`2b48e494`, `data.json` sha256 `15d61c22...`), only prompts of 64000 to 129024 tokens
+(chat template included) are used, so every item fits the 128K window with room for the
+answer, and the picks go round-robin over the six domains. Default: 8 items (all six
+domains, both difficulties; mean about 81K tokens), answers up to 32 tokens. The
+selection is made once and stored in `<out>/longbench_selection.json`; a rerun reuses it,
+and other settings in the same `--out` are refused. Per result: `score` (1 = correct
+letter), `grade.checks` (`correct`, `answered`), `longbench` (id, domain, difficulty).
+Per arm: `accuracy` in `summary_by_ri.csv`.
+
 ## Setup (once, from a fresh clone)
 
 Requirements: Apple Silicon Mac, Python 3.12 to 3.14 (upstream verified 3.14), git,
-**about 40 GB free disk**: models ~5 GB, plus saved 128K sessions of ~2-3 GB each.
+**about 40 GB free disk**: models and LongBench v2 data ~5.5 GB, plus saved 128K sessions of ~2-3 GB each.
 A finished sample deletes its session, but a sample with a failed run keeps it so
 a rerun can reuse it, so several can pile up after failures (see "After a crash or
 failed runs").
@@ -95,18 +158,23 @@ python@3.12`) and exits 1, so `PY` is empty and `"$PY" -m venv` fails; run that
 command, then the block again.
 
 Download the two pinned model snapshots (Llama-3.1-8B-Instruct 4-bit, ~4.5 GB, not
-gated; Qwen2.5-0.5B-Instruct 4-bit, ~0.3 GB, for the smoke test):
+gated; Qwen2.5-0.5B-Instruct 4-bit, ~0.3 GB, for the smoke test) and the pinned
+LongBench v2 `data.json` (~465 MB, public, not gated; the sha256 is checked):
 
 ```bash
 python scripts/hamon_prefetch_bench.py --fetch-models all --models-dir ~/hamon-bench/models
 ```
+
+The data lands in `~/hamon-bench/models/longbench-v2/data.json`, next to the models; the
+longbench suite finds it there from `--model` (or pass `--longbench-data <path>`). If it
+is missing, the suite downloads it into the Hugging Face cache at start.
 
 (Equivalent with the Hugging Face CLI:
 `hf download mlx-community/Meta-Llama-3.1-8B-Instruct-4bit --revision 241a666dad6cb93c8ff213d39a7f34a36bf26db4 --local-dir ~/hamon-bench/models/llama-3.1-8b-instruct-4bit`
 and
 `hf download mlx-community/Qwen2.5-0.5B-Instruct-4bit --revision a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3 --local-dir ~/hamon-bench/models/qwen2.5-0.5b-instruct-4bit`.)
 
-## 1. Smoke test (a few minutes)
+## 1. Smoke test (about 10 minutes)
 
 ```bash
 cd ~/hamon-bench/HKV && source .venv/bin/activate
@@ -116,13 +184,23 @@ python scripts/hamon_prefetch_bench.py --smoke \
 echo "exit code: $?"
 ```
 
+The smoke run covers all three suites with one model load, one subdirectory each:
+`needle` (2 RULER prompts of 4096 tokens), `longgen` (one `multihop_correction` prompt
+of 4096 tokens, answers up to 64 tokens) and `longbench` (the shortest LongBench v2 item
+that fits 16384 tokens, about 12.6K, answers up to 16 tokens), each at RI 1 and 8 plus
+`stock_full_kv`. The 0.5B model's grades mean nothing here; the smoke run only proves
+every suite runs end to end. Add `--suite <name>` to smoke a single suite.
+
 Pass criteria:
 
-- exit code 0;
-- `~/hamon-bench/out/smoke/summary_by_ri.csv` has rows for refresh_interval `1`, `8`
-  and `stock_full_kv`;
-- `summary.csv` column `decode_paths` says `flash` (the refresh-interval path);
-- the log line `RI=1 traces: [...]` lists three files.
+- exit code 0, and the last line `Suites finished: {'needle': 0, 'longgen': 0, 'longbench': 0}`;
+- in each of `~/hamon-bench/out/smoke/{needle,longgen,longbench}/`, `summary_by_ri.csv`
+  has rows for refresh_interval `1`, `8` and `stock_full_kv`, and `summary.csv`
+  column `decode_paths` says `flash` (the refresh-interval path);
+- `longgen/` and `longbench/` also have `summary_by_check.csv`; `longbench/bench.log`
+  shows `LongBench v2 data: ... (sha256 ok)`;
+- the log line `RI=1 traces: [...]` lists three files for needle and longgen, two for
+  longbench (no gold positions for a letter answer).
 
 ## 1b. Hook speed check: main vs this branch (about 10 minutes)
 
@@ -153,7 +231,13 @@ noise band and a verdict), `overhead.csv` (one row per run), `overhead.log`, and
 `--repeats N`, `--target-tokens N`, `--decode-tokens N`, `--ri N`, or a larger model
 with `--model ~/hamon-bench/models/llama-3.1-8b-instruct-4bit --target-tokens 16384`.
 
-## 2. Full run (target under 3 h)
+## 2. Full runs
+
+Run the three commands one after another (any order; needle first is the usual one).
+Each resumes on its own: if one crashes or stops at its budget, rerun that same command
+and only its missing runs are done; the other suites are not touched.
+
+### 2a. needle (about 115 min, budget 175)
 
 ```bash
 cd ~/hamon-bench/HKV && source .venv/bin/activate
@@ -170,10 +254,43 @@ The script prints a pessimistic estimate at start (about 115 min) and a refined 
 after each sample. It stops starting new samples once the next one would pass
 175 min (`--time-budget-min`).
 
+### 2b. longgen (about 75 min, budget 90)
+
+```bash
+cd ~/hamon-bench/HKV && source .venv/bin/activate
+caffeinate -dims python scripts/hamon_prefetch_bench.py --suite longgen \
+  --model ~/hamon-bench/models/llama-3.1-8b-instruct-4bit \
+  --out ~/hamon-bench/out/longgen
+echo "exit code: $?"
+```
+
+Defaults: 4 prompts of 129024 tokens (`code_gen` and `multihop_correction`, samples 0
+and 1), answers up to 512 tokens, RI 1 8 16 32 plus `stock_full_kv`. Options:
+`--longgen-items N`, `--longgen-tasks ...` (add `cross_section_runbook`),
+`--max-new-tokens N`, `--time-budget-min N`.
+
+### 2c. longbench (about 45 min, budget 60)
+
+```bash
+cd ~/hamon-bench/HKV && source .venv/bin/activate
+caffeinate -dims python scripts/hamon_prefetch_bench.py --suite longbench \
+  --model ~/hamon-bench/models/llama-3.1-8b-instruct-4bit \
+  --out ~/hamon-bench/out/longbench
+echo "exit code: $?"
+```
+
+Defaults: 8 LongBench v2 items of 64K-129K tokens over all six domains, answers up to 32
+tokens, RI 1 8 16 32 plus `stock_full_kv`. Choosing the items tokenizes the candidate
+prompts once (under a minute) and stores them in `longbench_selection.json`. Options:
+`--longbench-items N`, `--longbench-min-tokens N`, `--longbench-data <path>`.
+
+### Exit codes and reruns (all suites)
+
 Exit codes: `0` all done; `2` finished with some failed runs (details in
 `bench.log`); `3` stopped at the time budget. For `2` or `3`, run the same command
 again: finished (refresh_interval, sample) files are skipped, saved sessions are
-reused, only missing or failed runs are redone.
+reused, only missing or failed runs are redone. A suite refuses an `--out` directory
+that holds another suite's results.
 
 ### After a crash or failed runs
 
@@ -187,8 +304,9 @@ reused, only missing or failed runs are redone.
   without it; only the full-KV recall reference is missing.
 - **Disk:** a sample whose runs did not all finish keeps its saved session in
   `<out>/sessions/<sample>/` (~2-3 GB at 128K) for the rerun. Check with
-  `du -sh ~/hamon-bench/out/full/sessions`. When you are done with a run directory
-  (results copied, no rerun planned), free the space with
+  `du -sh ~/hamon-bench/out/full/sessions` (same for `out/longgen`, `out/longbench`).
+  When you are done with a run directory (results copied, no rerun planned), free the
+  space with
   `rm -rf ~/hamon-bench/out/full/sessions ~/hamon-bench/out/full/work ~/hamon-bench/out/full/ref`
   (results, CSVs, log and traces are kept). A later rerun then prefills those samples
   again.
@@ -197,23 +315,31 @@ reused, only missing or failed runs are redone.
 
 ```bash
 cd ~/hamon-bench/out
-tar czf prefetch_full.tgz --exclude 'full/sessions' --exclude 'full/work' --exclude 'full/ref' full
-tar czf prefetch_smoke.tgz --exclude 'smoke/sessions' --exclude 'smoke/work' --exclude 'smoke/ref' smoke
+tar czf prefetch_smoke.tgz --exclude '*/sessions' --exclude '*/work' --exclude '*/ref' smoke
 tar czf prefetch_overhead.tgz --exclude 'overhead/main-*' --exclude 'overhead/work' overhead
+tar czf prefetch_full.tgz --exclude 'full/sessions' --exclude 'full/work' --exclude 'full/ref' full
+tar czf prefetch_longgen.tgz --exclude 'longgen/sessions' --exclude 'longgen/work' --exclude 'longgen/ref' longgen
+tar czf prefetch_longbench.tgz --exclude 'longbench/sessions' --exclude 'longbench/work' --exclude 'longbench/ref' longbench
 ```
 
 The archives contain `results.json`, `summary.csv`, `summary_by_ri.csv`,
-`manifest.json` (config, versions, chip), `bench.log`, `results/` and `traces/`.
-`sessions/`, `ref/` and `work/` are scratch; the script deletes them as samples
-complete.
+`manifest.json` (config, versions, chip), `bench.log`, `results/` and `traces/`; the
+longgen and longbench ones also `summary_by_check.csv`, and longbench
+`longbench_selection.json`. `sessions/`, `ref/` and `work/` are scratch; the script
+deletes them as samples complete.
 
 ## Options worth knowing
 
-- `--ri 1 8 16 32`, `--tasks ...`, `--samples-per-task N`, `--target-tokens N`
+- `--suite needle|longgen|longbench` (one suite per `--out`)
+- `--ri 1 8 16 32`, `--tasks ...`, `--samples-per-task N`, `--target-tokens N` (needle;
+  `--target-tokens` also sets the longgen prompt size and the longbench length limit)
+- `--longgen-items N`, `--longgen-tasks ...`, `--longbench-items N`,
+  `--longbench-min-tokens N`, `--longbench-data <path>`, `--max-new-tokens N`
 - `--cold-quant int8|wht4|wht3`, `--no-value-residual`, `--hot-window N`
 - `--no-stock` skips the full-KV reference; `--no-evict` keeps the OS file cache warm
 - `--keep-sessions` keeps the saved prefill sessions (several GB each)
-- `--dry-run` runs the whole pipeline on a fake backend without MLX (CI / Linux)
+- `--time-budget-min N` sets the suite's hard stop (defaults 175 / 90 / 60)
+- `--dry-run` runs every suite on a fake backend without MLX (CI / Linux)
 
 ## Notes and limits
 
@@ -230,3 +356,9 @@ complete.
   are not counted as finished, so a rerun redoes them.
 - Llama-3.1's native window is 131072 tokens, so the default prompt size is
   131072 - 2048 = 129024 tokens to leave room for the chat template and the answer.
+  The same 129024 is the longest LongBench v2 prompt the longbench suite accepts (313 of
+  the 503 items fit; 126 of those are 64K or longer).
+- LongBench v2 answers are a single letter, so its accuracy moves little between
+  refresh intervals; the long-generation suite is the one built to show that gap.
+- The longgen code grader runs the model's code in a separate Python process
+  (`python -I`, 5 s limit), as script 54 does.
