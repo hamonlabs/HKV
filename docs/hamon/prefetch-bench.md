@@ -15,23 +15,44 @@ Per (refresh_interval, sample), one JSON file in `results/riNNN/`:
 - decode tokens/s and per-step decode time; prefill time (each sample is prefilled
   once, saved with `horizonkv.save_session`, and re-opened with
   `load_session(refresh_interval=ri)` for every interval, so all intervals start
-  from the identical prefill state);
+  from the identical prefill state). **Warm-up:** `decode_tps` leaves out decode
+  step 0, which carries the Metal kernel compile and first-touch cost (it also holds
+  the first refresh after the session load, at every interval). `decode_tps_median`
+  (1 / median step time, also without step 0) and `decode_tps_all_steps` are reported
+  next to it; the raw `decode_step_s` list keeps every step;
 - refresh wait: wall time blocked on cold-tier refresh (block selection + SSD reads +
   value residual), total and per decode step, measured after `mx.eval` of the query so
-  earlier GPU work is not counted;
+  earlier GPU work is not counted. It is split into `refresh_read_total_s` (time inside
+  the cold-tier reads, from `GroupL4Archive.total_read_ms`; `read_ms` per refresh in
+  the events) and `refresh_other_total_s` (the rest: block selection, host copies,
+  value residual). Timed runs record only cheap counters; block ids are built only in
+  the untimed trace pass;
 - refresh count per layer and the cause of each refresh: `interval` (working set aged
   out), `hot_window` (hot-window promotion invalidated it), `new_chunk` (multi-token
   chunk), `empty` (no working set yet, e.g. the first step after a session load);
 - recall: RULER grader from `scripts/58_bench_ruler_longbench_v2.py`;
 - KL(RI=1 || RI) and top-1 agreement, teacher-forced on the RI=1 token stream so every
   position has the same prefix;
-- peak MLX memory and peak process RSS;
+- memory:
+  - `mx_peak_gib`: MLX peak during the run (all live MLX buffers, including the model
+    weights and, from the first `stock_full_kv` arm on, the kept second model copy);
+  - `mx_base_gib`: MLX active memory just before the run starts (weights plus any
+    kept model copy);
+  - `mx_peak_over_base_gib` = peak - base: what opening the session and decoding
+    added. **Use this one to compare samples and intervals**; the raw peak jumps by
+    the size of the stock model copy after sample 1's stock arm;
+  - `rss_peak_gib`: peak process RSS. On macOS RSS leaves out most Metal / unified
+    memory allocations, so this is the host-side (numpy, reads) peak, not the total
+    footprint;
 - cold-tier bytes: HorizonKV's logical byte counter, the OS physical counters
   (system-wide disk read bytes and this process's block reads), and a verdict
   (`ssd (file cache bypassed)`, `file cache (reads were cached)`, `mixed`).
   HorizonKV opens cold-tier files with `F_NOCACHE` on macOS; on top of that the script
   evicts the saved session files from the OS file cache before every run
-  (`msync(MS_INVALIDATE)`, no sudo). The verdict shows whether that worked.
+  (`msync(MS_INVALIDATE)`, no sudo). The verdict shows whether that worked. If a run
+  read more than 64 MiB without an `ssd` verdict, the log prints a `WARNING` line and
+  the result gets `cache_warning` (also a column in `summary.csv`); the final summary
+  counts them.
 
 At RI=1 an extra, untimed teacher-forced pass on the same token stream writes
 `traces/<sample>/`:
@@ -49,20 +70,29 @@ prompts: recall, prefill time, decode tokens/s, peak memory.
 ## Setup (once, from a fresh clone)
 
 Requirements: Apple Silicon Mac, Python 3.12 to 3.14 (upstream verified 3.14), git,
-about 20 GB free disk (models ~5 GB, one saved 128K session at a time, a few GB).
+**about 40 GB free disk**: models ~5 GB, plus saved 128K sessions of ~2-3 GB each.
+A finished sample deletes its session, but a sample with a failed run keeps it so
+a rerun can reuse it, so several can pile up after failures (see "After a crash or
+failed runs").
 
 ```bash
 cd ~/hamon-bench
 git clone https://github.com/hamonlabs/HKV.git
 cd HKV
 git checkout feat/1-prefetch-bench        # or the exact commit you were given
-python3 --version                         # must print 3.12, 3.13 or 3.14
-python3 -m venv .venv
+PY=$(sh scripts/hamon_pick_python.sh)     # prints a Python 3.12-3.14, or the exact install command
+"$PY" -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e . -c constraints-apple-silicon.txt
-python -m pip install psutil
+python -m pip install psutil==7.2.2
 ```
+
+`scripts/hamon_pick_python.sh` takes the first of `python3.14`, `python3.13`,
+`python3.12`, `python3` that is 3.12-3.14. If there is none (e.g. `python3` is the
+Command Line Tools 3.9), it prints the command to run instead (`brew install
+python@3.12`) and exits 1, so `PY` is empty and `"$PY" -m venv` fails; run that
+command, then the block again.
 
 Download the two pinned model snapshots (Llama-3.1-8B-Instruct 4-bit, ~4.5 GB, not
 gated; Qwen2.5-0.5B-Instruct 4-bit, ~0.3 GB, for the smoke test):
@@ -94,6 +124,35 @@ Pass criteria:
 - `summary.csv` column `decode_paths` says `flash` (the refresh-interval path);
 - the log line `RI=1 traces: [...]` lists three files.
 
+## 1b. Hook speed check: main vs this branch (about 10 minutes)
+
+Shows that the recorder hooks cost nothing when the recorder is off: decode
+tokens/s of upstream `main` (9e08461) against this branch, same model, prompt and
+settings, recorder not installed. Run it after the smoke test and before the full run.
+
+```bash
+cd ~/hamon-bench/HKV && source .venv/bin/activate
+python scripts/hamon_hook_overhead.py \
+  --model ~/hamon-bench/models/qwen2.5-0.5b-instruct-4bit \
+  --out ~/hamon-bench/out/overhead
+echo "exit code: $?"
+```
+
+How it works: `git archive 9e08461` puts the main tree in `<out>/main-9e08461/`
+(this checkout is untouched, the same venv is used). Each measurement is a fresh
+process that imports HorizonKV from one tree only (checked), prefills the same 4096
+token prompt, decodes 8 untimed + 128 timed greedy steps at refresh_interval 1 (the
+hooked refresh branch runs on every step, the worst case). Arms alternate main,
+branch, main, ... with one uncounted warm-up per arm and 5 counted runs per arm.
+Rerunning the same command reuses finished runs.
+
+Output: `overhead.json` (mean, spread, min/max per arm, difference in %, a ~95%
+noise band and a verdict), `overhead.csv` (one row per run), `overhead.log`, and
+`runs/`. Pass criteria: verdict `no measurable difference` and
+`tokens_identical_across_runs: true` (both trees produce the same tokens). Options:
+`--repeats N`, `--target-tokens N`, `--decode-tokens N`, `--ri N`, or a larger model
+with `--model ~/hamon-bench/models/llama-3.1-8b-instruct-4bit --target-tokens 16384`.
+
 ## 2. Full run (target under 3 h)
 
 ```bash
@@ -116,12 +175,31 @@ Exit codes: `0` all done; `2` finished with some failed runs (details in
 again: finished (refresh_interval, sample) files are skipped, saved sessions are
 reused, only missing or failed runs are redone.
 
+### After a crash or failed runs
+
+- **Any other exit** (the process aborts or is killed, no exit code 0/2/3, e.g. a
+  Metal out-of-memory abort: MLX usually ends the process instead of raising an
+  error, so the script cannot record it): run the same command once more. It resumes
+  where it stopped.
+- **If it dies again in the same place**, look at the last lines of `bench.log`. If
+  the last thing started was `stock_full_kv` (plain MLX cache at 128K needs the most
+  memory), rerun with `--no-stock` added. The HKV runs and their results are complete
+  without it; only the full-KV recall reference is missing.
+- **Disk:** a sample whose runs did not all finish keeps its saved session in
+  `<out>/sessions/<sample>/` (~2-3 GB at 128K) for the rerun. Check with
+  `du -sh ~/hamon-bench/out/full/sessions`. When you are done with a run directory
+  (results copied, no rerun planned), free the space with
+  `rm -rf ~/hamon-bench/out/full/sessions ~/hamon-bench/out/full/work ~/hamon-bench/out/full/ref`
+  (results, CSVs, log and traces are kept). A later rerun then prefills those samples
+  again.
+
 ## 3. Files to bring back
 
 ```bash
 cd ~/hamon-bench/out
 tar czf prefetch_full.tgz --exclude 'full/sessions' --exclude 'full/work' --exclude 'full/ref' full
 tar czf prefetch_smoke.tgz --exclude 'smoke/sessions' --exclude 'smoke/work' --exclude 'smoke/ref' smoke
+tar czf prefetch_overhead.tgz --exclude 'overhead/main-*' --exclude 'overhead/work' overhead
 ```
 
 The archives contain `results.json`, `summary.csv`, `summary_by_ri.csv`,
@@ -148,5 +226,7 @@ complete.
 - Refreshes on the MLX GQA path are not staggered across layers: all layers refresh on
   the same step. Per-step wait therefore spikes every `refresh_interval` steps.
 - `physical_bytes_read_system` is system-wide; keep the Mac otherwise idle.
+- Result files carry `schema_version` 2. Files from an older version of the script
+  are not counted as finished, so a rerun redoes them.
 - Llama-3.1's native window is 131072 tokens, so the default prompt size is
   131072 - 2048 = 129024 tokens to leave room for the chat template and the answer.
