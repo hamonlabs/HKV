@@ -136,6 +136,8 @@ complete.
 - `--no-stock` skips the full-KV reference; `--no-evict` keeps the OS file cache warm
 - `--keep-sessions` keeps the saved prefill sessions (several GB each)
 - `--dry-run` runs the whole pipeline on a fake backend without MLX (CI / Linux)
+- `--drift-caps 32 128`, `--tau`, `--tau-file`: drift-adaptive refresh arms, see
+  [drift-refresh.md](drift-refresh.md)
 
 ## Notes and limits
 
