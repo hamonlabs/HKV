@@ -57,7 +57,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 FULL_MODEL = "mlx-community/Meta-Llama-3.1-8B-Instruct-4bit"
 FULL_MODEL_REVISION = "241a666dad6cb93c8ff213d39a7f34a36bf26db4"
@@ -77,11 +77,20 @@ RESULT_KEYS = (
 )
 CSV_COLUMNS = (
     "refresh_interval", "sample_id", "task", "status", "prompt_tokens", "score", "gen_tokens",
-    "decode_tps", "prefill_s", "prefill_reused", "refresh_steps", "refresh_wait_total_s",
+    "decode_tps", "decode_tps_median", "prefill_s", "prefill_reused", "refresh_steps", "refresh_wait_total_s",
+    "refresh_read_total_s", "refresh_other_total_s",
     "refresh_wait_mean_per_step_s", "refresh_wait_max_step_s", "logical_bytes_read",
-    "physical_bytes_read_system", "physical_read_ops_process", "cache_verdict",
-    "kl_mean", "kl_max", "top1_agree", "kl_positions", "mx_peak_gib", "rss_peak_gib",
-    "decode_paths",
+    "physical_bytes_read_system", "physical_read_ops_process", "cache_verdict", "cache_warning",
+    "kl_mean", "kl_max", "top1_agree", "kl_positions", "mx_peak_gib", "mx_base_gib", "mx_peak_over_base_gib",
+    "rss_peak_gib", "decode_paths",
+)
+# A run that read more than this from the cold tier without an `ssd` verdict gets a WARNING.
+CACHE_WARN_BYTES = 64 * 2**20
+MEMORY_NOTE = (
+    "mx_peak_gib: MLX peak (all live MLX buffers, incl. model weights and, once loaded, the kept "
+    "stock_full_kv model copy). mx_base_gib: MLX active memory just before the run (weights and any "
+    "kept model copy). mx_peak_over_base_gib = peak - base: memory this run added; compare this one "
+    "across samples. rss_peak_gib: host process RSS; on macOS it leaves out most Metal allocations."
 )
 
 
@@ -157,6 +166,50 @@ def cache_verdict(logical_bytes: int, physical_bytes: Optional[int]) -> str:
     return "mixed"
 
 
+def cache_warning(verdict: str, logical_bytes: int) -> Optional[str]:
+    """A WARNING line when a run read a lot from the cold tier but not (provably) from the SSD."""
+    if logical_bytes > CACHE_WARN_BYTES and not str(verdict).startswith("ssd"):
+        return (f"WARNING: cache_verdict is {verdict!r} with {logical_bytes / 2**20:.0f} MiB of logical cold-tier "
+                f"reads; refresh wait may not reflect SSD reads (eviction failed, --no-evict, or no OS counter)")
+    return None
+
+
+def decode_rates(step_s: Sequence[float]) -> dict[str, Any]:
+    """Decode tok/s without step 0 (it carries the Metal kernel compile / first-touch cost).
+    With a single step nothing is dropped. The all-steps rate is kept for reference."""
+    steps = [float(s) for s in step_s]
+    timed = steps[1:] if len(steps) > 1 else steps
+    t = float(sum(timed))
+    med = float(np.median(timed)) if timed else 0.0
+    t_all = float(sum(steps))
+    return {
+        "decode_tps": (len(timed) / t) if t > 0 else 0.0,
+        "decode_tps_median": (1.0 / med) if med > 0 else 0.0,
+        "decode_tps_all_steps": (len(steps) / t_all) if t_all > 0 else 0.0,
+        "decode_warmup_steps_excluded": len(steps) - len(timed),
+    }
+
+
+def _gib(nbytes: Optional[int]) -> Optional[float]:
+    return None if nbytes is None else nbytes / 2**30
+
+
+def memory_fields(peak: Optional[int], base: Optional[int], rss_peak: int) -> dict[str, Any]:
+    over = None if peak is None or base is None else max(0, peak - base)
+    return {"mx_peak_gib": _gib(peak), "mx_base_gib": _gib(base), "mx_peak_over_base_gib": _gib(over),
+            "rss_peak_gib": rss_peak / 2**30, "note": MEMORY_NOTE}
+
+
+def mx_active_bytes(mx: Any) -> Optional[int]:
+    for fn in (getattr(mx, "get_active_memory", None), getattr(getattr(mx, "metal", None), "get_active_memory", None)):
+        if fn is not None:
+            try:
+                return int(fn())
+            except Exception:
+                pass
+    return None
+
+
 # --------------------------------------------------------------------------------------
 # Files
 # --------------------------------------------------------------------------------------
@@ -201,13 +254,13 @@ def validate_result(rec: dict[str, Any]) -> list[str]:
     missing = [k for k in RESULT_KEYS if k not in rec]
     problems = [f"missing key: {k}" for k in missing]
     if not missing and rec["status"] == "ok":
-        for k in ("refresh_wait_total_s", "refresh_wait_per_step_s", "logical_bytes_read"):
+        for k in ("refresh_wait_total_s", "refresh_read_total_s", "refresh_wait_per_step_s", "logical_bytes_read"):
             if k not in rec["refresh"]:
                 problems.append(f"missing refresh.{k}")
-        for k in ("mx_peak_gib", "rss_peak_gib"):
+        for k in ("mx_peak_gib", "mx_base_gib", "mx_peak_over_base_gib", "rss_peak_gib"):
             if k not in rec["memory"]:
                 problems.append(f"missing memory.{k}")
-        for k in ("logical_bytes_read", "physical_bytes_read_system", "cache_verdict"):
+        for k in ("logical_bytes_read", "physical_bytes_read_system", "cache_verdict", "cache_warning"):
             if k not in rec["io"]:
                 problems.append(f"missing io.{k}")
         if len(rec["decode_step_s"]) != rec["decode_steps"]:
@@ -563,6 +616,7 @@ class DecodeOut:
     rss_peak_bytes: int
     io: dict[str, Optional[int]]            # io_delta()
     evicted_files: int
+    mx_base_bytes: Optional[int] = None     # MLX active memory just before the session was opened
 
 
 class Backend:
@@ -644,9 +698,9 @@ def build_result(
     prefill_reused: bool,
 ) -> dict[str, Any]:
     steps = len(dec.step_s)
-    dec_time = float(sum(dec.step_s))
     logical = int(dec.refresh.get("logical_bytes_read", 0))
     phys = dec.io.get("sys_read_bytes")
+    verdict = cache_verdict(logical, phys)
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "ok",
@@ -663,7 +717,7 @@ def build_result(
         "gen_tokens": len(dec.tokens),
         "tokens": [int(t) for t in dec.tokens],
         "decode_steps": steps,
-        "decode_tps": (steps / dec_time) if dec_time > 0 else 0.0,
+        **decode_rates(dec.step_s),
         "decode_step_s": [float(s) for s in dec.step_s],
         "prediction": dec.text,
         "gold": list(item["gold"]),
@@ -671,8 +725,7 @@ def build_result(
         "refresh": dec.refresh,
         "kl": {"vs_refresh_interval": 1, "note": kl_note, **(kl or {})},
         "memory": {
-            "mx_peak_gib": None if dec.mx_peak_bytes is None else dec.mx_peak_bytes / 2**30,
-            "rss_peak_gib": dec.rss_peak_bytes / 2**30,
+            **memory_fields(dec.mx_peak_bytes, dec.mx_base_bytes, dec.rss_peak_bytes),
             "prefill_mx_peak_gib": pre.get("mx_peak_gib"),
             "prefill_rss_peak_gib": pre.get("rss_peak_gib"),
         },
@@ -680,7 +733,8 @@ def build_result(
             "logical_bytes_read": logical,
             "physical_bytes_read_system": phys,
             "physical_read_ops_process": dec.io.get("proc_read_ops"),
-            "cache_verdict": cache_verdict(logical, phys),
+            "cache_verdict": verdict,
+            "cache_warning": cache_warning(verdict, logical),
             "f_nocache": sys.platform == "darwin",
             "evicted_files_before_run": dec.evicted_files,
             "note": "physical_bytes_read_system is system-wide (psutil), so other disk activity adds to it; "
@@ -704,21 +758,27 @@ def csv_row(rec: dict[str, Any]) -> dict[str, Any]:
         "score": rec.get("score"),
         "gen_tokens": rec.get("gen_tokens"),
         "decode_tps": rec.get("decode_tps"),
+        "decode_tps_median": rec.get("decode_tps_median"),
         "prefill_s": rec.get("prefill_s"),
         "prefill_reused": rec.get("prefill_reused"),
         "refresh_steps": r.get("refresh_steps"),
         "refresh_wait_total_s": r.get("refresh_wait_total_s"),
+        "refresh_read_total_s": r.get("refresh_read_total_s"),
+        "refresh_other_total_s": r.get("refresh_other_total_s"),
         "refresh_wait_mean_per_step_s": r.get("refresh_wait_mean_per_step_s"),
         "refresh_wait_max_step_s": r.get("refresh_wait_max_step_s"),
         "logical_bytes_read": io.get("logical_bytes_read"),
         "physical_bytes_read_system": io.get("physical_bytes_read_system"),
         "physical_read_ops_process": io.get("physical_read_ops_process"),
         "cache_verdict": io.get("cache_verdict"),
+        "cache_warning": io.get("cache_warning"),
         "kl_mean": kl.get("kl_mean"),
         "kl_max": kl.get("kl_max"),
         "top1_agree": kl.get("top1_agree"),
         "kl_positions": kl.get("positions"),
         "mx_peak_gib": mem.get("mx_peak_gib"),
+        "mx_base_gib": mem.get("mx_base_gib"),
+        "mx_peak_over_base_gib": mem.get("mx_peak_over_base_gib"),
         "rss_peak_gib": mem.get("rss_peak_gib"),
         "decode_paths": "|".join(r.get("decode_paths", [])),
     }
@@ -739,8 +799,10 @@ def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 "n_samples": len(sub),
                 "recall_mean": _mean([r["score"] for r in sub]),
                 "decode_tps_mean": _mean([r["decode_tps"] for r in sub]),
+                "decode_tps_median_mean": _mean([r.get("decode_tps_median") for r in sub]),
                 "prefill_s_mean": _mean([r["prefill_s"] for r in sub]),
                 "refresh_wait_total_s_mean": _mean([r["refresh"]["refresh_wait_total_s"] for r in sub]),
+                "refresh_read_total_s_mean": _mean([r["refresh"].get("refresh_read_total_s") for r in sub]),
                 "refresh_wait_mean_per_step_s": _mean([r["refresh"]["refresh_wait_mean_per_step_s"] for r in sub]),
                 "refresh_share_of_decode": _mean(
                     [
@@ -753,8 +815,10 @@ def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
                 "kl_mean": _mean([r["kl"].get("kl_mean") for r in sub]),
                 "top1_agree_mean": _mean([r["kl"].get("top1_agree") for r in sub]),
                 "mx_peak_gib_max": max((r["memory"]["mx_peak_gib"] or 0.0) for r in sub),
+                "mx_peak_over_base_gib_max": max((r["memory"].get("mx_peak_over_base_gib") or 0.0) for r in sub),
                 "rss_peak_gib_max": max(r["memory"]["rss_peak_gib"] for r in sub),
                 "cache_verdicts": sorted({r["io"]["cache_verdict"] for r in sub}),
+                "cache_warnings": sum(1 for r in sub if r["io"].get("cache_warning")),
             }
         )
     return rows
@@ -780,6 +844,7 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
             "decode_tps_mean": _mean([r["decode_tps"] for r in stock_ok]),
             "prefill_s_mean": _mean([r["prefill_s"] for r in stock_ok]),
             "mx_peak_gib_max": max((r["memory"]["mx_peak_gib"] or 0.0) for r in stock_ok),
+            "mx_peak_over_base_gib_max": max((r["memory"].get("mx_peak_over_base_gib") or 0.0) for r in stock_ok),
             "rss_peak_gib_max": max(r["memory"]["rss_peak_gib"] for r in stock_ok),
             "cache_verdicts": [],
         })
@@ -789,8 +854,11 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     atomic_write_json(out / "results.json", report)
     stock_rows = [{"refresh_interval": "stock_full_kv", "sample_id": r.get("sample_id"), "task": r.get("task"),
                    "status": r.get("status"), "prompt_tokens": r.get("prompt_tokens"), "score": r.get("score"),
-                   "gen_tokens": r.get("gen_tokens"), "decode_tps": r.get("decode_tps"), "prefill_s": r.get("prefill_s"),
+                   "gen_tokens": r.get("gen_tokens"), "decode_tps": r.get("decode_tps"),
+                   "decode_tps_median": r.get("decode_tps_median"), "prefill_s": r.get("prefill_s"),
                    "mx_peak_gib": (r.get("memory") or {}).get("mx_peak_gib"),
+                   "mx_base_gib": (r.get("memory") or {}).get("mx_base_gib"),
+                   "mx_peak_over_base_gib": (r.get("memory") or {}).get("mx_peak_over_base_gib"),
                    "rss_peak_gib": (r.get("memory") or {}).get("rss_peak_gib")} for r in stock]
     for name, rows, cols in (
         ("summary.csv", [csv_row(r) for r in records] + stock_rows, CSV_COLUMNS),
@@ -1043,6 +1111,10 @@ def run_sweep(
                                  "wall_s_this_invocation": clock() - t_start})
     n_err = sum(1 for r in report["results"] if r.get("status") != "ok")
     log(f"Done: {report['n_results']} result files ({n_err} errors). Summary: {out / 'summary_by_ri.csv'}")
+    n_warn = sum(1 for r in report["results"] if r.get("status") == "ok" and (r.get("io") or {}).get("cache_warning"))
+    if n_warn:
+        log(f"WARNING: {n_warn} run(s) read over {CACHE_WARN_BYTES // 2**20} MiB without an `ssd` cache verdict; "
+            f"their refresh wait may be file-cache time, not SSD time (see cache_warning in summary.csv).")
     for row in report["summary_by_ri"]:
         log("  RI={refresh_interval:>3} n={n_samples} recall={r} tok/s={t} wait/step={w} KL={k} top1={a} verdict={v}".format(
             refresh_interval=row["refresh_interval"], n_samples=row["n_samples"],
@@ -1061,6 +1133,8 @@ def _log_result(log: Callable[[str], None], rec: dict[str, Any]) -> None:
         f"logical={rec['io']['logical_bytes_read'] / 2**20:.1f}MiB phys={rec['io']['physical_bytes_read_system']} "
         f"({rec['io']['cache_verdict']}) KL={_fmt(rec['kl'].get('kl_mean'))} top1={_fmt(rec['kl'].get('top1_agree'))} "
         f"pred={rec['prediction'][:60]!r}")
+    if rec["io"].get("cache_warning"):
+        log(f"[{rec['sample_id']}] RI={rec['refresh_interval']}: {rec['io']['cache_warning']}")
 
 
 # --------------------------------------------------------------------------------------
@@ -1196,6 +1270,11 @@ class MLXBackend(Backend):
         mx, hkv = self.mx, self.hkv
         sdir = self._sdir(sid) / "session"
         evicted = evict_file_cache(dir_files(sdir)) if self.cfg.evict_cache else 0
+        # Base = what is resident before this run (weights, plus the stock model copy once it is
+        # loaded); the peak is reset here too, so peak - base is what opening + decoding added.
+        mx.clear_cache()
+        base = mx_active_bytes(mx)
+        mx.reset_peak_memory()
         caches = hkv.load_session(sdir, refresh_interval=int(ri))
         rec = prefetch_probe.RefreshRecorder(
             capture_block_ids=capture_traces,
@@ -1208,7 +1287,6 @@ class MLXBackend(Backend):
         step_s: list[float] = []
         logit_rows: list[np.ndarray] = []
         try:
-            mx.reset_peak_memory()
             io0 = io_snapshot()
             with RssPeak() as rss:
                 ctx = prefetch_probe.recording(rec) if record else _nullcontext()
@@ -1248,6 +1326,7 @@ class MLXBackend(Backend):
             rss_peak_bytes=rss.peak,
             io=io_delta(io0, io1),
             evicted_files=evicted,
+            mx_base_bytes=base,
         )
 
     def stock(self, sid: str, item: dict[str, Any], *, max_new_tokens: int) -> dict[str, Any]:
@@ -1267,6 +1346,8 @@ class MLXBackend(Backend):
         ids_mx = mx.array([ids], dtype=mx.int32)
         step_s: list[float] = []
         try:
+            mx.clear_cache()
+            base = mx_active_bytes(mx)
             mx.reset_peak_memory()
             with RssPeak() as rss:
                 t0 = time.perf_counter()
@@ -1293,16 +1374,16 @@ class MLXBackend(Backend):
         finally:
             del cache
             mx.clear_cache()
-        dec_t = float(sum(step_s))
         return {
             "prompt_tokens": len(ids),
             "prefill_s": prefill_s,
             "gen_tokens": len(tokens),
             "decode_steps": len(step_s),
-            "decode_tps": (len(step_s) / dec_t) if dec_t > 0 else 0.0,
+            **decode_rates(step_s),
+            "decode_step_s": step_s,
             "prediction": self.tokenizer.decode(tokens, skip_special_tokens=True).strip(),
             "tokens": tokens,
-            "memory": {"mx_peak_gib": peak / 2**30, "rss_peak_gib": rss.peak / 2**30},
+            "memory": memory_fields(peak, base, rss.peak),
         }
 
     def release(self, sid: str) -> None:
@@ -1382,7 +1463,8 @@ class FakeBackend(Backend):
             st.n_sink = 4
             st.ring_pos = np.arange(1000, 1512)
             st.ep_pos = [np.array([40]), np.array([-1])]
-            st.l4_archives = [type("Arch", (), {"total_bytes_read": 0, "box_block_size": 16})() for _ in range(self.n_kv)]
+            st.l4_archives = [type("Arch", (), {"total_bytes_read": 0, "total_read_ms": 0.0, "box_block_size": 16})()
+                              for _ in range(self.n_kv)]
             st._l4_cache_pos_sets = [set(), set()]
             states.append(type("Cache", (), {"layer_state": st, "layer_idx": li})())
         rec.bind(states)
@@ -1401,6 +1483,7 @@ class FakeBackend(Backend):
                     clock[0] += 0.002
                     for a in st.l4_archives:
                         a.total_bytes_read += 4096
+                        a.total_read_ms += 0.5
                     st._l4_cache_pos_sets = [{16 * (step + li), 16 * (step + li) + 3}, {32 * li}]
                     rec.refresh_end(st)
             rec.stop()
@@ -1416,7 +1499,7 @@ class FakeBackend(Backend):
             queries=rec.query_array() if capture_traces else None,
             gold=rec.gold_array() if capture_traces else None,
             mx_peak_bytes=2**30, rss_peak_bytes=2 * 2**30,
-            io={"sys_read_bytes": 0, "proc_read_ops": 0}, evicted_files=0,
+            io={"sys_read_bytes": 0, "proc_read_ops": 0}, evicted_files=0, mx_base_bytes=2**29,
         )
 
     def stock(self, sid: str, item: dict[str, Any], *, max_new_tokens: int) -> dict[str, Any]:
@@ -1424,8 +1507,8 @@ class FakeBackend(Backend):
             raise RuntimeError(f"injected failure {sid} stock")
         self.decodes.append((sid, -1, False))
         return {"prompt_tokens": self.cfg.target_tokens, "prefill_s": 2.0, "gen_tokens": 3, "decode_steps": 2,
-                "decode_tps": 50.0, "prediction": " ".join(item["gold"]), "tokens": [1, 2, 3],
-                "memory": {"mx_peak_gib": 3.0, "rss_peak_gib": 4.0}}
+                **decode_rates([0.05, 0.02]), "prediction": " ".join(item["gold"]), "tokens": [1, 2, 3],
+                "memory": memory_fields(3 * 2**30, 2**30, 4 * 2**30)}
 
     def release(self, sid: str) -> None:
         self.released.append(sid)
