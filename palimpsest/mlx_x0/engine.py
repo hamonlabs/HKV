@@ -33,6 +33,7 @@ from palimpsest.mlx_x0.flash_decode import flash_decode_int8_metal
 from palimpsest.mlx_x0.kernels import gated_delta_adm_metal, gated_delta_scan_metal
 from palimpsest.mlx_x0.l4_archive import GroupL4Archive, L4Config, select_l4_groups
 from palimpsest.mlx_x0 import prefetch_probe as _probe
+from palimpsest.mlx_x0 import refresh_policy as _refresh_policy
 
 NovMode = Literal["kept", "sm_lev", "reservoir", "none"]
 SlotSpec = Union[list[int], list[list[int]]]
@@ -503,6 +504,7 @@ class X0LayerState:
         self._l4_cache = None
         self._l4_cache_pos_sets: list[set[int]] = [set() for _ in range(n_kv)]
         self._l4_cache_age: int = 0
+        self.refresh_policy: _refresh_policy.Policy = _refresh_policy.FixedPolicy()  # decode-time L4 refresh rule
         # v0.8.0: GPU-resident Gibbs variational residual working set (O(H*D) = tiny registers, refreshed every ri steps)
         self._l4_res_k: Optional[mx.array] = None         # (H, D) float32
         self._l4_res_v: Optional[mx.array] = None         # (H, D) float32
@@ -1024,7 +1026,8 @@ class X0LayerState:
                 did_refresh = False
                 _rec = None
                 q_np_shared: Optional[np.ndarray] = None
-                if self._l4_cache is None or self._l4_cache_age >= ref_int:
+                # refresh_interval is the cap; the default FixedPolicy is exactly `cache None or age >= cap`
+                if self.refresh_policy.should_refresh(self._l4_cache is None, self._l4_cache_age, ref_int, q_raw):
                     _rec = _probe._ACTIVE  # opt-in refresh recorder; None by default
                     if _rec is not None:
                         _rec.refresh_begin(self, q_rot, q_raw, "flash")
