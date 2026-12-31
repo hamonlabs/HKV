@@ -87,7 +87,7 @@ def test_engine_hooks_are_guarded_and_only_in_refresh_branches():
     assert len(re.findall(r"_probe\._ACTIVE", src)) == 2
     assert src.count("_rec.refresh_begin(") == 2 and src.count("_rec.refresh_end(") == 2
     assert src.count("if _rec is not None:") == 4
-    flash = src.index("if self._l4_cache is None or self._l4_cache_age >= ref_int:")
+    flash = src.index("if self.refresh_policy.should_refresh(self._l4_cache is None, self._l4_cache_age, ref_int, q_raw):")
     assert src.index("_rec = _probe._ACTIVE", flash) - flash < 200
 
 

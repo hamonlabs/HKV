@@ -76,7 +76,7 @@ RESULT_KEYS = (
     "refresh", "kl", "memory", "io",
 )
 CSV_COLUMNS = (
-    "refresh_interval", "sample_id", "task", "status", "prompt_tokens", "score", "gen_tokens",
+    "refresh_interval", "arm", "policy", "cap", "tau", "sample_id", "task", "status", "prompt_tokens", "score", "gen_tokens",
     "decode_tps", "prefill_s", "prefill_reused", "refresh_steps", "refresh_wait_total_s",
     "refresh_wait_mean_per_step_s", "refresh_wait_max_step_s", "logical_bytes_read",
     "physical_bytes_read_system", "physical_read_ops_process", "cache_verdict",
@@ -189,6 +189,10 @@ def sample_id(task: str, idx: int, target_tokens: int) -> str:
 
 def result_path(out: Path, ri: int, sid: str) -> Path:
     return out / "results" / f"ri{int(ri):03d}" / f"{sid}.json"
+
+
+def arm_path(out: Path, arm: "Arm", sid: str) -> Path:
+    return out / "results" / arm.key / f"{sid}.json"
 
 
 def is_done(path: Path) -> bool:
@@ -422,6 +426,10 @@ class SweepConfig:
     keep_sessions: bool = False
     evict_cache: bool = True
     stock_arm: bool = True  # plain MLX KV cache on the same prompts: recall reference
+    # Drift-adaptive refresh arms (refresh_policy.DriftPolicy), one per cap; empty = Phase 1 sweep only.
+    drift_caps: tuple[int, ...] = ()
+    tau: float = 0.2                 # global tau when no tau file is given (refresh_policy.DEFAULT_TAU)
+    tau_file: Optional[str] = None   # per-layer tau JSON from scripts/hamon_tau_replay.py
     est_stock_prefill_tps: float = 900.0
     est_stock_decode_tps: float = 15.0
     # Runtime model used only for the printed estimate (refined after each sample)
@@ -435,6 +443,69 @@ def ordered_ris(ris: Sequence[int]) -> list[int]:
     """Unique refresh intervals, RI=1 first (it is the KL reference), then ascending."""
     uniq = sorted({max(1, int(r)) for r in ris})
     return uniq
+
+
+@dataclasses.dataclass(frozen=True)
+class Arm:
+    """One decode configuration run on every sample's saved session.
+
+    `fixed`: today's rule at refresh_interval `interval` (Phase 1 arms; Phase 3 arm A).
+    `drift`: DriftPolicy with `interval` as the cap (Phase 3 arms B = cap 32, C = cap 128).
+    """
+
+    policy: str
+    interval: int
+
+    @property
+    def key(self) -> str:
+        """Result folder name: `ri008` (same as Phase 1) or `drift_c032`."""
+        return f"ri{self.interval:03d}" if self.policy == "fixed" else f"drift_c{self.interval:03d}"
+
+    @property
+    def label(self) -> str:
+        """Summary label: `8` for fixed arms (as in Phase 1), `drift_c32` for drift arms."""
+        return str(self.interval) if self.policy == "fixed" else f"drift_c{self.interval}"
+
+
+def plan_arms(cfg: "SweepConfig") -> list[Arm]:
+    """Fixed RIs (RI=1 first: it is the KL reference), then drift caps ascending."""
+    return ([Arm("fixed", ri) for ri in ordered_ris(cfg.ris)]
+            + [Arm("drift", c) for c in sorted({max(1, int(c)) for c in cfg.drift_caps})])
+
+
+def tau_config(cfg: "SweepConfig") -> Any:
+    from palimpsest.mlx_x0.refresh_policy import TauConfig
+
+    return TauConfig.load(cfg.tau_file) if cfg.tau_file else TauConfig(cfg.tau, source="--tau")
+
+
+def arm_of(rec: dict[str, Any]) -> Arm:
+    return Arm(str(rec.get("policy") or "fixed"), int(rec.get("refresh_interval", 0)))
+
+
+def policy_layers(caches: Sequence[Any]) -> list[int]:
+    """Model layer index of every cache that has a layer_state (same order as refresh_policy.install)."""
+    return [int(getattr(c, "layer_idx", i)) for i, c in enumerate(caches) if getattr(c, "layer_state", None) is not None]
+
+
+def drift_summary(rows: Sequence[Sequence[Optional[float]]], layers: Sequence[int],
+                  taus: Sequence[Optional[float]]) -> dict[str, Any]:
+    """Drift per decode step per layer, as read by the policy on that step (drift of the previous
+    step's query, lagged by design). None = not measured (refresh or seed on the previous step)."""
+    per_step = [[None if v is None else round(float(v), 5) for v in r] for r in rows]
+    cols = list(zip(*per_step)) if per_step else [() for _ in layers]
+    per_layer_max = {}
+    for li, col in zip(layers, cols):
+        vals = [v for v in col if v is not None]
+        per_layer_max[str(li)] = max(vals) if vals else None
+    return {
+        "layers": [int(li) for li in layers],
+        "tau_per_layer": [None if t is None else float(t) for t in taus],
+        "per_step": per_step,
+        "max_per_layer": per_layer_max,
+        "definition": "drift = max over KV groups of 1 - cosine(mean pre-RoPE query, value at the last refresh); "
+                      "row t is the value the policy read at decode step t (computed on step t-1)",
+    }
 
 
 def plan_samples(cfg: SweepConfig) -> list[tuple[str, int]]:
@@ -468,6 +539,10 @@ def estimate_sample_s(cfg: SweepConfig, task: str) -> float:
             total += cfg.est_load_s + 1.3 * gen / _decode_tps_for(cfg, 1)
         elif 1 in cfg.ris:
             total += cfg.est_load_s + kl_n / _decode_tps_for(cfg, ri)
+    for cap in cfg.drift_caps:  # drift arms refresh at least as often as fixed RI=cap
+        total += cfg.est_load_s + gen / _decode_tps_for(cfg, cap)
+        if 1 in cfg.ris:
+            total += cfg.est_load_s + kl_n / _decode_tps_for(cfg, cap)
     if cfg.stock_arm:
         total += cfg.target_tokens / cfg.est_stock_prefill_tps + gen / cfg.est_stock_decode_tps
     return total
@@ -495,6 +570,9 @@ def full_config(args: argparse.Namespace) -> SweepConfig:
         keep_sessions=args.keep_sessions,
         evict_cache=not args.no_evict,
         stock_arm=not args.no_stock,
+        drift_caps=tuple(args.drift_caps or ()),
+        tau=args.tau,
+        tau_file=args.tau_file,
     )
 
 
@@ -516,6 +594,9 @@ def smoke_config(args: argparse.Namespace) -> SweepConfig:
         keep_sessions=args.keep_sessions,
         evict_cache=not args.no_evict,
         stock_arm=not args.no_stock,
+        drift_caps=tuple(args.drift_caps or ()),
+        tau=args.tau,
+        tau_file=args.tau_file,
         est_stock_prefill_tps=8000.0,
         est_stock_decode_tps=60.0,
         est_prefill_tps=4000.0,
@@ -563,6 +644,9 @@ class DecodeOut:
     rss_peak_bytes: int
     io: dict[str, Optional[int]]            # io_delta()
     evicted_files: int
+    # Drift arms: per decode step, per layer, the drift the policy read on that step
+    # (drift of the previous step's query; None = not measured on that step).
+    drift: Optional[dict[str, Any]] = None
 
 
 class Backend:
@@ -590,8 +674,13 @@ class Backend:
         record: bool = True,
         capture_traces: bool = False,
         watch_positions: Optional[Sequence[int]] = None,
+        policy: str = "fixed",
+        tau: Any = None,
     ) -> DecodeOut:
-        """Re-open the saved session at `ri` and decode greedily (or teacher-forced)."""
+        """Re-open the saved session at `ri` and decode greedily (or teacher-forced).
+
+        `policy="drift"` installs a DriftPolicy per layer (tau from the TauConfig `tau`) with
+        `ri` as the cap; `"fixed"` leaves the engine's default FixedPolicy in place."""
         raise NotImplementedError
 
     def stock(self, sid: str, item: dict[str, Any], *, max_new_tokens: int) -> dict[str, Any]:
@@ -642,11 +731,15 @@ def build_result(
     kl: Optional[dict[str, Any]],
     kl_note: str,
     prefill_reused: bool,
+    arm: Optional["Arm"] = None,
+    tau: Any = None,
 ) -> dict[str, Any]:
     steps = len(dec.step_s)
     dec_time = float(sum(dec.step_s))
     logical = int(dec.refresh.get("logical_bytes_read", 0))
     phys = dec.io.get("sys_read_bytes")
+    arm = arm or Arm("fixed", int(ri))
+    drift_arm = arm.policy == "drift"
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "ok",
@@ -654,6 +747,12 @@ def build_result(
         "task": item["task"],
         "sample_idx": int(item["sample_idx"]),
         "refresh_interval": int(ri),
+        "arm": arm.label,
+        "policy": arm.policy,
+        "cap": int(ri),  # fixed: the interval itself; drift: the cap (refresh at least this often)
+        "tau": (tau.label() if tau is not None else None) if drift_arm else None,
+        "tau_config": (tau.to_json() | {"source": tau.source} if tau is not None else None) if drift_arm else None,
+        "drift": dec.drift if drift_arm else None,
         "target_tokens": int(item["target_tokens"]),
         "depths": item.get("depths", []),
         "prompt_tokens": int(pre["prompt_tokens"]),
@@ -695,8 +794,13 @@ def csv_row(rec: dict[str, Any]) -> dict[str, Any]:
     kl = rec.get("kl", {}) if ok else {}
     mem = rec.get("memory", {}) if ok else {}
     io = rec.get("io", {}) if ok else {}
+    arm = arm_of(rec) if rec.get("refresh_interval") is not None else None
     return {
         "refresh_interval": rec.get("refresh_interval"),
+        "arm": arm.label if arm else None,
+        "policy": arm.policy if arm else None,
+        "cap": rec.get("cap", rec.get("refresh_interval")),
+        "tau": rec.get("tau"),
         "sample_id": rec.get("sample_id"),
         "task": rec.get("task"),
         "status": rec.get("status"),
@@ -730,14 +834,27 @@ def _mean(xs: Sequence[Optional[float]]) -> Optional[float]:
 
 
 def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per arm: fixed RIs first (as in Phase 1), then drift caps.
+
+    `recall_mean_even` / `recall_mean_odd` split by sample_idx: tau is tuned on odd samples
+    (scripts/hamon_tau_replay.py), so drift results are reported on even samples."""
     rows = []
-    for ri in sorted({int(r["refresh_interval"]) for r in records if r.get("status") == "ok"}):
-        sub = [r for r in records if r.get("status") == "ok" and int(r["refresh_interval"]) == ri]
+    ok = [r for r in records if r.get("status") == "ok"]
+    arms = sorted({arm_of(r) for r in ok}, key=lambda a: (a.policy != "fixed", a.interval))
+    for arm in arms:
+        sub = [r for r in ok if arm_of(r) == arm]
         rows.append(
             {
-                "refresh_interval": ri,
+                "refresh_interval": arm.interval,
+                "arm": arm.label,
+                "policy": arm.policy,
+                "cap": arm.interval,
+                "tau": ";".join(sorted({str(r.get("tau")) for r in sub})) if arm.policy == "drift" else None,
                 "n_samples": len(sub),
                 "recall_mean": _mean([r["score"] for r in sub]),
+                "recall_mean_even": _mean([r["score"] for r in sub if int(r.get("sample_idx", 0)) % 2 == 0]),
+                "recall_mean_odd": _mean([r["score"] for r in sub if int(r.get("sample_idx", 0)) % 2 == 1]),
+                "refresh_events_mean": _mean([r["refresh"].get("refresh_events") for r in sub]),
                 "decode_tps_mean": _mean([r["decode_tps"] for r in sub]),
                 "prefill_s_mean": _mean([r["prefill_s"] for r in sub]),
                 "refresh_wait_total_s_mean": _mean([r["refresh"]["refresh_wait_total_s"] for r in sub]),
@@ -762,11 +879,13 @@ def summarize_by_ri(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     records = []
-    for p in sorted((out / "results").glob("ri*/*.json")):
+    paths = sorted((out / "results").glob("ri*/*.json")) + sorted((out / "results").glob("drift_c*/*.json"))
+    for p in paths:
         rec = read_json(p)
         if isinstance(rec, dict):
             records.append(rec)
-    records.sort(key=lambda r: (str(r.get("sample_id")), int(r.get("refresh_interval", 0))))
+    records.sort(key=lambda r: (str(r.get("sample_id")), str(r.get("policy") or "fixed") != "fixed",
+                                int(r.get("refresh_interval", 0))))
     stock = [r for r in (read_json(p) for p in sorted((out / "results" / "stock_full_kv").glob("*.json")))
              if isinstance(r, dict)]
     by_ri = summarize_by_ri(records)
@@ -775,6 +894,7 @@ def write_outputs(out: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         row = {k: None for k in (by_ri[0].keys() if by_ri else ("refresh_interval",))}
         row.update({
             "refresh_interval": "stock_full_kv",
+            "arm": "stock_full_kv",
             "n_samples": len(stock_ok),
             "recall_mean": _mean([r["score"] for r in stock_ok]),
             "decode_tps_mean": _mean([r["decode_tps"] for r in stock_ok]),
@@ -813,7 +933,7 @@ def stock_path(out: Path, sid: str) -> Path:
 
 def sample_complete(out: Path, cfg: SweepConfig, sid: str) -> bool:
     ris = ordered_ris(cfg.ris)
-    if not all(is_done(result_path(out, ri, sid)) for ri in ris):
+    if not all(is_done(arm_path(out, arm, sid)) for arm in plan_arms(cfg)):
         return False
     if 1 in ris:
         rec1 = read_json(result_path(out, 1, sid)) or {}
@@ -922,17 +1042,23 @@ def run_sweep(
     t_start = clock()
     out.mkdir(parents=True, exist_ok=True)
     ris = ordered_ris(cfg.ris)
+    arms = plan_arms(cfg)
+    tau = tau_config(cfg) if cfg.drift_caps else None  # a bad --tau-file fails here, before any work
     samples = plan_samples(cfg)
     manifest = {
         "benchmark": "hkv_prefetch_baseline",
         "schema_version": SCHEMA_VERSION,
         "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in dataclasses.asdict(cfg).items()},
+        "arms": [a.label for a in arms],
+        "tau": None if tau is None else {"label": tau.label(), "source": tau.source, **tau.to_json()},
         "backend": backend.describe(),
     }
     atomic_write_json(out / "manifest.json", manifest)
 
     todo = [(t, i) for t, i in samples if not sample_complete(out, cfg, sample_id(t, i, cfg.target_tokens))]
     est = estimate_runtime_s(cfg, todo)
+    if tau is not None:
+        log(f"Drift arms {[a.label for a in arms if a.policy == 'drift']}: tau {tau.label()} (from {tau.source})")
     log(f"Plan: {len(samples)} samples x RI {ris} ({cfg.mode}, model {cfg.model}, ~{cfg.target_tokens} tokens); "
         f"{len(samples) - len(todo)} samples already finished, {len(todo)} to run.")
     log(f"Expected runtime: about {est / 60:.0f} min (pessimistic model: prefill {cfg.est_prefill_tps:.0f} tok/s, "
@@ -959,11 +1085,12 @@ def run_sweep(
             pre = backend.prepare(sid, item)
         except Exception as exc:  # keep going: an unattended run should not die on one sample
             log(f"[{sid}] prefill FAILED: {exc!r}\n{traceback.format_exc()}")
-            for ri in ris:
-                if not is_done(result_path(out, ri, sid)):
-                    atomic_write_json(result_path(out, ri, sid), {
+            for arm in arms:
+                if not is_done(arm_path(out, arm, sid)):
+                    atomic_write_json(arm_path(out, arm, sid), {
                         "schema_version": SCHEMA_VERSION, "status": "error", "sample_id": sid, "task": task,
-                        "refresh_interval": ri, "error": f"prefill: {exc!r}"})
+                        "refresh_interval": arm.interval, "policy": arm.policy, "arm": arm.label,
+                        "error": f"prefill: {exc!r}"})
             continue
         log(f"[{sid}] prompt {pre['prompt_tokens']} tokens, prefill {pre['prefill_s']:.1f} s"
             f"{' (reused saved session)' if pre.get('reused') else ''}")
@@ -979,16 +1106,19 @@ def run_sweep(
         max_new = task_max_new_tokens(task, cfg)
         watch = [int(p) for p in pre.get("needle_positions") or []]
 
-        for ri in ris:
-            rp = result_path(out, ri, sid)
+        for arm in arms:
+            ri = arm.interval
+            rp = arm_path(out, arm, sid)
+            arm_tau = tau if arm.policy == "drift" else None
             try:
-                if ri == 1:
+                if arm == Arm("fixed", 1):
                     _run_reference(backend, cfg, out, log, sid, item, pre, max_new, watch, prefill_reused)
                     continue
                 if is_done(rp):
                     continue
                 dec = backend.decode(sid, ri, first_token=pre["first_token"], max_new_tokens=max_new,
-                                     capture_logits=False, record=True, capture_traces=False)
+                                     capture_logits=False, record=True, capture_traces=False,
+                                     policy=arm.policy, tau=arm_tau)
                 reused = prefill_reused()
                 kl: Optional[dict[str, Any]] = None
                 note = "RI=1 not in --ri; no KL"
@@ -996,7 +1126,8 @@ def run_sweep(
                 if ref is not None:
                     ref_tokens, ref_logits = ref
                     tf = backend.decode(sid, ri, first_token=pre["first_token"], max_new_tokens=len(ref_tokens),
-                                        teacher_tokens=ref_tokens, capture_logits=True, record=False)
+                                        teacher_tokens=ref_tokens, capture_logits=True, record=False,
+                                        policy=arm.policy, tau=arm_tau)
                     assert tf.logits is not None
                     kl = kl_top1(ref_logits, tf.logits)
                     note = f"teacher-forced on the RI=1 token stream ({kl['positions']} positions)"
@@ -1004,14 +1135,15 @@ def run_sweep(
                     note = "RI=1 reference unavailable (see RI=1 error); no KL"
                 sc = bench58().score_ruler_prediction(dec.text, item["gold"])
                 rec = build_result(sid=sid, item=item, ri=ri, pre=pre, dec=dec, score=sc, kl=kl, kl_note=note,
-                                   prefill_reused=reused)
+                                   prefill_reused=reused, arm=arm, tau=arm_tau)
                 atomic_write_json(rp, rec)
                 _log_result(log, rec)
             except Exception as exc:
-                log(f"[{sid}] RI={ri} FAILED: {exc!r}\n{traceback.format_exc()}")
+                log(f"[{sid}] arm {arm.label} FAILED: {exc!r}\n{traceback.format_exc()}")
                 if not is_done(rp):
                     atomic_write_json(rp, {"schema_version": SCHEMA_VERSION, "status": "error", "sample_id": sid,
-                                           "task": task, "refresh_interval": ri, "error": repr(exc)})
+                                           "task": task, "refresh_interval": ri, "policy": arm.policy,
+                                           "arm": arm.label, "error": repr(exc)})
 
         if cfg.stock_arm and not is_done(stock_path(out, sid)):
             try:
@@ -1044,8 +1176,9 @@ def run_sweep(
     n_err = sum(1 for r in report["results"] if r.get("status") != "ok")
     log(f"Done: {report['n_results']} result files ({n_err} errors). Summary: {out / 'summary_by_ri.csv'}")
     for row in report["summary_by_ri"]:
-        log("  RI={refresh_interval:>3} n={n_samples} recall={r} tok/s={t} wait/step={w} KL={k} top1={a} verdict={v}".format(
-            refresh_interval=row["refresh_interval"], n_samples=row["n_samples"],
+        log("  {arm:>13} n={n_samples} recall={r} tok/s={t} wait/step={w} KL={k} top1={a} verdict={v}".format(
+            arm=(f"RI={row['refresh_interval']}" if row.get("policy") == "fixed" else str(row.get("arm"))),
+            n_samples=row["n_samples"],
             r=_fmt(row["recall_mean"]), t=_fmt(row["decode_tps_mean"]), w=_fmt(row["refresh_wait_mean_per_step_s"]),
             k=_fmt(row["kl_mean"]), a=_fmt(row["top1_agree_mean"]), v=",".join(row["cache_verdicts"])))
     return report
@@ -1056,7 +1189,9 @@ def _fmt(x: Optional[float]) -> str:
 
 
 def _log_result(log: Callable[[str], None], rec: dict[str, Any]) -> None:
-    log(f"[{rec['sample_id']}] RI={rec['refresh_interval']}: score={rec['score']:.2f} "
+    arm = arm_of(rec)
+    name = f"RI={arm.interval}" if arm.policy == "fixed" else f"{arm.label} (tau {rec.get('tau')})"
+    log(f"[{rec['sample_id']}] {name}: score={rec['score']:.2f} refreshes={rec['refresh'].get('refresh_events')} "
         f"tok/s={rec['decode_tps']:.2f} wait={rec['refresh']['refresh_wait_total_s']:.2f}s "
         f"logical={rec['io']['logical_bytes_read'] / 2**20:.1f}MiB phys={rec['io']['physical_bytes_read_system']} "
         f"({rec['io']['cache_verdict']}) KL={_fmt(rec['kl'].get('kl_mean'))} top1={_fmt(rec['kl'].get('top1_agree'))} "
@@ -1190,13 +1325,18 @@ class MLXBackend(Backend):
         record: bool = True,
         capture_traces: bool = False,
         watch_positions: Optional[Sequence[int]] = None,
+        policy: str = "fixed",
+        tau: Any = None,
     ) -> DecodeOut:
-        from palimpsest.mlx_x0 import prefetch_probe
+        from palimpsest.mlx_x0 import prefetch_probe, refresh_policy
 
         mx, hkv = self.mx, self.hkv
         sdir = self._sdir(sid) / "session"
         evicted = evict_file_cache(dir_files(sdir)) if self.cfg.evict_cache else 0
-        caches = hkv.load_session(sdir, refresh_interval=int(ri))
+        caches = hkv.load_session(sdir, refresh_interval=int(ri))  # drift arms: ri is the cap
+        policies = refresh_policy.install(caches, "drift", tau) if policy == "drift" else []
+        layer_ids = policy_layers(caches)
+        drift_rows: list[list[Optional[float]]] = []
         rec = prefetch_probe.RefreshRecorder(
             capture_block_ids=capture_traces,
             capture_queries=capture_traces,
@@ -1225,6 +1365,8 @@ class MLXBackend(Backend):
                         mx.eval(nxt, row)
                         step_s.append(time.perf_counter() - t0)
                         rec.stop()
+                        if policies:  # plain Python floats the policies already read: no GPU sync
+                            drift_rows.append([p.last_drift for p in policies])
                         if capture_logits:
                             logit_rows.append(np.array(row.astype(mx.float32)))
                         tokens.append(int(teacher_tokens[step + 1]) if teacher_tokens else int(nxt.item()))
@@ -1248,6 +1390,7 @@ class MLXBackend(Backend):
             rss_peak_bytes=rss.peak,
             io=io_delta(io0, io1),
             evicted_files=evicted,
+            drift=drift_summary(drift_rows, layer_ids, [getattr(p, "tau", None) for p in policies]) if policies else None,
         )
 
     def stock(self, sid: str, item: dict[str, Any], *, max_new_tokens: int) -> dict[str, Any]:
@@ -1362,15 +1505,28 @@ class FakeBackend(Backend):
             base = base + np.random.default_rng(ri * 101 + step).normal(0.0, 0.05 * math.log2(ri), self.VOCAB)
         return base.astype(np.float32)
 
+    def _query(self, step: int, li: int) -> np.ndarray:
+        """Synthetic pre-RoPE query (H, 1, D): a topic direction that jumps every 6 steps, plus noise."""
+        d, h = 8, self.n_kv * 2
+        topic = np.zeros(d, np.float32)
+        topic[(step // 6 + li) % d] = 1.0
+        noise = np.random.default_rng(step * 31 + li).normal(0.0, 0.05, (h, d)).astype(np.float32)
+        return (topic[None, :] + noise)[:, None, :]
+
     def decode(self, sid: str, ri: int, *, first_token: int, max_new_tokens: int,
                teacher_tokens: Optional[Sequence[int]] = None, capture_logits: bool = False,
                record: bool = True, capture_traces: bool = False,
-               watch_positions: Optional[Sequence[int]] = None) -> DecodeOut:
+               watch_positions: Optional[Sequence[int]] = None,
+               policy: str = "fixed", tau: Any = None) -> DecodeOut:
+        """Runs the real refresh policies (numpy arrays) on synthetic queries; the engine's age
+        bookkeeping is mirrored, so fixed policy refreshes on `step % ri == 0`."""
+        from palimpsest.mlx_x0 import refresh_policy
         from palimpsest.mlx_x0.prefetch_probe import RefreshRecorder
 
-        if (sid, ri) in self.fail_on:
-            raise RuntimeError(f"injected failure {sid} RI={ri}")
-        self.decodes.append((sid, ri, teacher_tokens is not None))
+        run_key: Any = ri if policy == "fixed" else f"drift{ri}"
+        if (sid, run_key) in self.fail_on:
+            raise RuntimeError(f"injected failure {sid} {run_key}")
+        self.decodes.append((sid, run_key, teacher_tokens is not None))
         clock = [0.0]
         rec = RefreshRecorder(capture_block_ids=capture_traces, capture_queries=capture_traces,
                               watch_positions=watch_positions if capture_traces else None,
@@ -1384,8 +1540,14 @@ class FakeBackend(Backend):
             st.ep_pos = [np.array([40]), np.array([-1])]
             st.l4_archives = [type("Arch", (), {"total_bytes_read": 0, "box_block_size": 16})() for _ in range(self.n_kv)]
             st._l4_cache_pos_sets = [set(), set()]
+            st._l4_cache = None
+            st._l4_cache_age = 0
+            st.refresh_policy = refresh_policy.FixedPolicy()
             states.append(type("Cache", (), {"layer_state": st, "layer_idx": li})())
         rec.bind(states)
+        policies = (refresh_policy.install(states, "drift", tau, schedule=lambda x: None, float32=np.float32)
+                    if policy == "drift" else [])
+        drift_rows: list[list[Optional[float]]] = []
         tokens = [int(teacher_tokens[0]) if teacher_tokens else int(first_token)]
         n_forward = (len(teacher_tokens) - 1) if teacher_tokens else max(0, max_new_tokens - 1)
         rows, step_s = [], []
@@ -1393,19 +1555,28 @@ class FakeBackend(Backend):
             if teacher_tokens is None and tokens[-1] == 0:
                 break
             rec.start_step(step)
-            if record and step % ri == 0:
-                for li, c in enumerate(states):
-                    st = c.layer_state
-                    q = np.full((self.n_kv * 2, 1, 8), float(step + li), dtype=np.float32)
-                    rec.refresh_begin(st, q, q)
+            n_ref = 0
+            for li, c in enumerate(states):  # mirrors engine.forward_chunk's flash-branch bookkeeping
+                st = c.layer_state
+                q = self._query(step, li)
+                if st.refresh_policy.should_refresh(st._l4_cache is None, st._l4_cache_age, max(1, int(ri)), q):
+                    if record:
+                        rec.refresh_begin(st, q, q)
                     clock[0] += 0.002
                     for a in st.l4_archives:
                         a.total_bytes_read += 4096
                     st._l4_cache_pos_sets = [{16 * (step + li), 16 * (step + li) + 3}, {32 * li}]
-                    rec.refresh_end(st)
+                    st._l4_cache = ("pack",)
+                    st._l4_cache_age = 0
+                    n_ref += 1
+                    if record:
+                        rec.refresh_end(st)
+                st._l4_cache_age += 1
             rec.stop()
-            row = self._logits(sid, ri, step, tokens[-1])
-            step_s.append(0.01 + (0.002 * self.n_layers if step % ri == 0 else 0.0))
+            if policies:
+                drift_rows.append([p.last_drift for p in policies])
+            row = self._logits(sid, ri if policy == "fixed" else ri + 1000, step, tokens[-1])
+            step_s.append(0.01 + 0.002 * n_ref)
             rows.append(row)
             tokens.append(int(teacher_tokens[step + 1]) if teacher_tokens else int(np.argmax(row)))
         return DecodeOut(
@@ -1417,6 +1588,7 @@ class FakeBackend(Backend):
             gold=rec.gold_array() if capture_traces else None,
             mx_peak_bytes=2**30, rss_peak_bytes=2 * 2**30,
             io={"sys_read_bytes": 0, "proc_read_ops": 0}, evicted_files=0,
+            drift=drift_summary(drift_rows, policy_layers(states), [p.tau for p in policies]) if policies else None,
         )
 
     def stock(self, sid: str, item: dict[str, Any], *, max_new_tokens: int) -> dict[str, Any]:
@@ -1463,6 +1635,7 @@ def run_dry(out: Optional[Path]) -> dict[str, Any]:
         cfg = smoke_config(ns)
         cfg.mode = "dry-run"
         cfg.ris = (1, 8, 16)
+        cfg.drift_caps = (16,)
         log = Log(root / "bench.log")
         b1 = FakeBackend(cfg, root)
         rep = run_sweep(b1, cfg, root, log)
@@ -1471,7 +1644,11 @@ def run_dry(out: Optional[Path]) -> dict[str, Any]:
         problems = [p for r in rep["results"] for p in validate_result(r)]
         checks = {
             "results": rep["n_results"],
-            "expected_results": len(plan_samples(cfg)) * len(cfg.ris),
+            "expected_results": len(plan_samples(cfg)) * len(plan_arms(cfg)),
+            "drift_arm_ok": all(r.get("tau") is not None and r.get("drift") and r["drift"]["per_step"]
+                                and r["refresh"]["refresh_causes"].get("drift", 0) > 0
+                                for r in rep["results"] if r.get("policy") == "drift"),
+            "drift_results": sum(1 for r in rep["results"] if r.get("policy") == "drift"),
             "schema_problems": problems,
             "rerun_skipped_everything": not b2.prefills and not b2.decodes,
             "prefill_once_per_sample": len(b1.prefills) == len(plan_samples(cfg)),
@@ -1484,7 +1661,8 @@ def run_dry(out: Optional[Path]) -> dict[str, Any]:
         }
         ok = (checks["results"] == checks["expected_results"] and not problems and checks["rerun_skipped_everything"]
               and checks["prefill_once_per_sample"] and checks["ri1_kl_zero"] and checks["ri1_traces_ok"]
-              and checks["stock_results"] == len(plan_samples(cfg)) and rep2["n_results"] == rep["n_results"])
+              and checks["stock_results"] == len(plan_samples(cfg)) and rep2["n_results"] == rep["n_results"]
+              and checks["drift_arm_ok"] and checks["drift_results"] == len(plan_samples(cfg)))
         return {"dry_run_ok": bool(ok), **checks}
     finally:
         if tmp_ctx is not None:
@@ -1514,6 +1692,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--keep-sessions", action="store_true", help="Keep saved prefill sessions (several GB each at 128K).")
     ap.add_argument("--no-evict", action="store_true", help="Do not evict session files from the OS file cache before each run.")
     ap.add_argument("--no-stock", action="store_true", help="Skip the stock_full_kv (plain MLX cache) recall reference arm.")
+    ap.add_argument("--drift-caps", type=int, nargs="+", default=None,
+                    help="Add drift-adaptive refresh arms, one per cap (Phase 3: 32 128). Default: none.")
+    ap.add_argument("--tau", type=float, default=0.2,
+                    help="Global drift threshold when no --tau-file is given (default 0.2, uncalibrated placeholder).")
+    ap.add_argument("--tau-file", type=str, default=None,
+                    help="Per-layer tau JSON written by scripts/hamon_tau_replay.py (overrides --tau).")
     return ap.parse_args(argv)
 
 
